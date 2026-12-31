@@ -1,5 +1,5 @@
 import { episodeLoader, prepareEpisode } from "./next-episode"
-import { BROWSER_SOURCE_PREFIX, BROWSER_SOURCES_STORAGE_KEY, availableBrowserSources, matchingBrowserEpisodes, isHlsEpisode } from "./sources"
+import { BROWSER_SOURCE_PREFIX, BROWSER_SOURCES_STORAGE_KEY, availableBrowserSources, matchingBrowserEpisodes, isHlsEpisode, HTTP_ADDON_STORAGE_KEY, HTTP_ADDON_PREFIX, httpAddonState, resolveHttpAddon } from "./sources"
 import { list } from "./transport"
 import { cachedEpisodeMetadata, cachedEpisodePage, loadEpisodePage, type Metadata } from "./episode-metadata-cache"
 import { installGlobalPlayerLog, playerLogText, plog } from "./player-log"
@@ -341,24 +341,34 @@ export function BrowserEpisodes({ entry, watchEpisode }: { entry: Anime_Entry; w
     return matchingBrowserEpisodes(availableBrowserSources(), entry.mediaId, watchEpisode, channel).find(e => e.sourceId === id) || null
   })
 
+  const [addonConfig,setAddonConfig]=React.useState(httpAddonState)
+  const [requestedAddon]=React.useState(()=>{
+    if(typeof window==="undefined"||!watchEpisode)return null
+    const p=new URLSearchParams(window.location.search),a=httpAddonState().addons.find(x=>x.id===p.get("addonSource")),channel=p.get("audio")
+    return a?{id:a.id,audio:channel==="sub"?"sub" as const:channel==="dub"?"dub" as const:undefined}:null
+  })
+  const hindiPreferred=initial.preferences?.preferredAudio==="hindi"||initial.preferences?.pairedHindiEnabled===true
+  const initialAddonId=requestedAddon?.id||(!hindiPreferred?addonConfig.defaultId:null)
   const [selected, setSelected] = React.useState(watchEpisode || 0)
   const [audio, setAudio] = React.useState<"dub" | "sub">(
-    requestedBrowserSource?.audio || (initial.preferences?.preferredAudio === "sub" ? "sub" : "dub")
+    requestedBrowserSource?.audio || requestedAddon?.audio || (initial.preferences?.preferredAudio === "sub" ? "sub" : "dub")
   )
-  const [selectedServer, setSelectedServer] = React.useState<string>(requestedBrowserSource?.serverId || DEFAULT_SERVER)
+  const [selectedServer, setSelectedServer] = React.useState<string>(requestedBrowserSource?.serverId || (initialAddonId ? HTTP_ADDON_PREFIX + initialAddonId : DEFAULT_SERVER))
   const [browserSources, setBrowserSources] = React.useState(availableBrowserSources)
   React.useEffect(() => {
-    const refresh = () => setBrowserSources(availableBrowserSources())
+    const refresh = () => {setBrowserSources(availableBrowserSources());setAddonConfig(httpAddonState())}
     window.addEventListener("anidash-sources", refresh)
-    const onStorage = (event: StorageEvent) => { if (event.key === BROWSER_SOURCES_STORAGE_KEY || event.key === null) refresh() }
+    const onStorage = (event: StorageEvent) => { if (event.key === BROWSER_SOURCES_STORAGE_KEY || event.key === HTTP_ADDON_STORAGE_KEY || event.key === null) refresh() }
     window.addEventListener("storage", onStorage)
     return () => { window.removeEventListener("anidash-sources", refresh); window.removeEventListener("storage", onStorage) }
   }, [])
-  const isBrowserSelection = selectedServer.startsWith(BROWSER_SOURCE_PREFIX)
+  const isDynamicSelection=selectedServer.startsWith(HTTP_ADDON_PREFIX)
+  const isBrowserSelection = selectedServer.startsWith(BROWSER_SOURCE_PREFIX)||isDynamicSelection
+  const selectedHttpAddon=isDynamicSelection?addonConfig.addons.find(a=>HTTP_ADDON_PREFIX+a.id===selectedServer):undefined
   const browserEpisodes = React.useMemo(() => matchingBrowserEpisodes(browserSources, entry.mediaId, selected), [browserSources, entry.mediaId, selected])
-  const selectedBrowserEpisodes = isBrowserSelection ? browserEpisodes : undefined
-  const browserNextAvailable = React.useMemo(() => !isBrowserSelection || matchingBrowserEpisodes(browserSources, entry.mediaId, selected + 1, audio).some(e => e.serverId === selectedServer), [isBrowserSelection, browserSources, entry.mediaId, selected, audio, selectedServer])
-  const [requireHindi,setRequireHindi]=React.useState(!requestedBrowserSource && (initial.preferences?.preferredAudio === "hindi" || initial.preferences?.pairedHindiEnabled === true))
+  const selectedBrowserEpisodes = isBrowserSelection && !isDynamicSelection ? browserEpisodes : undefined
+  const browserNextAvailable = React.useMemo(() => !isBrowserSelection || isDynamicSelection || matchingBrowserEpisodes(browserSources, entry.mediaId, selected + 1, audio).some(e => e.serverId === selectedServer), [isBrowserSelection, isDynamicSelection, browserSources, entry.mediaId, selected, audio, selectedServer])
+  const [requireHindi,setRequireHindi]=React.useState(!requestedBrowserSource && !requestedAddon && hindiPreferred)
   // Read once per episode: a background preference sync must never restart the video that is playing.
   const pairedSource = React.useMemo(() => String(getStore().preferences?.pairedSource || "").toLowerCase(), [watchEpisode])
   const [serverMap, setServerMap] = React.useState<Record<string, { sub?: boolean; dub?: boolean }>>({})
@@ -484,7 +494,7 @@ export function BrowserEpisodes({ entry, watchEpisode }: { entry: Anime_Entry; w
     plog("advance-stream", hideServer ? "hide" : "keep")
     failedStreams.current.add(failedUrl)
     const failed = streamsRef.current.find(s => s.url === failedUrl)
-    if (hideServer && failed && failed.type !== "embed" && !failed.serverId?.startsWith(BROWSER_SOURCE_PREFIX)) markServerDead(failed.server)
+    if (hideServer && failed && failed.type !== "embed" && !failed.serverId?.startsWith(BROWSER_SOURCE_PREFIX) && !failed.serverId?.startsWith(HTTP_ADDON_PREFIX)) markServerDead(failed.server)
     const sameLanguage = (s: StreamSource) => {
       if (!failed) return false
       if (failed.lang || s.lang) return failed.lang === s.lang
@@ -702,7 +712,21 @@ export function BrowserEpisodes({ entry, watchEpisode }: { entry: Anime_Entry; w
     setCaptionText("")
     skippedSegments.current.clear()
 
-    // Explicitly selected browser manifests are resolved locally. Never send their IDs/URLs to provider APIs.
+    // HTTP addons resolve exact episode IDs directly, without executing provider code.
+    if(isDynamicSelection){
+      const controller=new AbortController()
+      freshLookupRequested.current=false;forcedEmbed.current=null;startupBegan.current=Date.now();failureLog.current=[];failedStreams.current.clear();stillResolving.current=false;waitingForMoreSources.current=false;setSourceReport(null)
+      streamsRef.current=[];setStreams([]);setActiveStream(null)
+      if(!selectedHttpAddon){setIsLoadingStream(false);setError("This HTTP addon is no longer installed. Select another source.")}
+      else {const addon=selectedHttpAddon;void resolveHttpAddon(addon,{anilistId:entry.mediaId,malId:m.idMal,format:m.format,episode:selected},audio,controller.signal).then(items=>{
+        if(!live||controller.signal.aborted)return
+        const options:StreamSource[]=items.map(s=>({url:s.url,server:addon.name,serverId:HTTP_ADDON_PREFIX+addon.id,type:s.format,isM3U8:s.format==="hls",isDub:s.audio==="unknown"?undefined:s.audio==="dub"}))
+        streamsRef.current=options;setStreams(options);setActiveStream(options[0]||null);setPlaybackRevision(n=>n+1);setIsLoadingStream(false)
+        if(!options.length)setError(addon.name+" has no compatible stream for this title, episode and audio selection.")
+      }).catch(e=>{if(live&&!controller.signal.aborted){setIsLoadingStream(false);setError(addon.name+": "+(e instanceof Error?e.message:"Stream discovery failed."))}})}
+      return ()=>{live=false;controller.abort()}
+    }
+    // Explicitly selected static manifests are resolved locally.
     if (isBrowserSelection) {
       const matches = (selectedBrowserEpisodes || []).filter(e => e.serverId === selectedServer && e.audio === audio)
       const options: StreamSource[] = [...new Map(matches.map(e => [e.url, {
@@ -845,7 +869,7 @@ export function BrowserEpisodes({ entry, watchEpisode }: { entry: Anime_Entry; w
       live = false
       stillResolving.current = false
     }
-  }, [entry.mediaId, selected, audio, selectedServer, watchMode, resolveNonce, requireHindi, pairedSource, isBrowserSelection, selectedBrowserEpisodes])
+  }, [entry.mediaId, selected, audio, selectedServer, watchMode, resolveNonce, requireHindi, pairedSource, isBrowserSelection, isDynamicSelection, selectedBrowserEpisodes, selectedHttpAddon, m.idMal, m.format])
 
   // Resolve URLs early, then actually load the next episode near the end.
   // With an ending marker, the next-episode preview follows the outro: count down when the outro finishes.
@@ -1740,7 +1764,7 @@ export function BrowserEpisodes({ entry, watchEpisode }: { entry: Anime_Entry; w
     if (watchMode) record(true)
     setAudio(channel)
     setSelectedServer(serverKey)
-    if (activeStream?.type === "embed" || serverKey.startsWith(BROWSER_SOURCE_PREFIX)) setResolveNonce(n => n + 1)
+    if (activeStream?.type === "embed" || serverKey.startsWith(BROWSER_SOURCE_PREFIX) || serverKey.startsWith(HTTP_ADDON_PREFIX)) setResolveNonce(n => n + 1)
     const s = getStore()
     saveStore({ ...s, preferences: { ...s.preferences, preferredAudio: channel } })
   }
@@ -1940,7 +1964,7 @@ export function BrowserEpisodes({ entry, watchEpisode }: { entry: Anime_Entry; w
   const synopsis = typeof mediaDetails.description === "string" ? mediaDetails.description.replace(/<br\s*\/?\s*>/gi, " ").replace(/<[^>]*>/g, "").replace(/&amp;/g, "&").replace(/&quot;/g, '"').replace(/&#39;|&apos;/g, "'").replace(/&nbsp;/g, " ").trim() : ""
   const episodeDateRaw = metadata[selected]?.aired
   const episodeDate = episodeDateRaw && Number.isFinite(Date.parse(episodeDateRaw)) ? new Date(episodeDateRaw).toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric", timeZone: "UTC" }) : ""
-  const displayedAudio = activeStream?.lang
+  const displayedAudio = activeStream?.serverId?.startsWith(HTTP_ADDON_PREFIX) && activeStream.isDub === undefined ? "Audio unspecified by addon" : activeStream?.lang
     ? LANG_NAMES[activeStream.lang] || activeStream.lang.toUpperCase()
     : requireHindi ? "Hindi"
     : (activeStream?.isDub ?? (audio === "dub")) ? "English DUB" : "Japanese SUB"
@@ -2355,7 +2379,7 @@ export function BrowserEpisodes({ entry, watchEpisode }: { entry: Anime_Entry; w
                 if (mediaAccessDenied.current) return
                 playbackStarted.current = true
                 autoRetries.current.n = 0
-                if (activeStream && activeStream.type !== "embed" && !activeStream.serverId?.startsWith(BROWSER_SOURCE_PREFIX)) rememberGoodServer(activeStream.isDub ? "dub" : "sub", activeStream.server)
+                if (activeStream && activeStream.type !== "embed" && !activeStream.serverId?.startsWith(BROWSER_SOURCE_PREFIX) && !activeStream.serverId?.startsWith(HTTP_ADDON_PREFIX)) rememberGoodServer(activeStream.isDub ? "dub" : "sub", activeStream.server)
                 if (hlsInstance.current) {
                   hlsInstance.current.config.maxMaxBufferLength = PLAYER_BUFFER_TARGET
                   hlsInstance.current.config.maxBufferLength = PLAYER_BUFFER_TARGET
@@ -2610,6 +2634,10 @@ export function BrowserEpisodes({ entry, watchEpisode }: { entry: Anime_Entry; w
                     </button>
                   })}
                 </div> : <p className="text-xs text-neutral-500">No installed source matches this episode.</p>}
+              </div>
+              <div className="space-y-2 border-b border-neutral-800 pb-3">
+                <div className="flex flex-wrap justify-between items-center gap-2"><h3 className="text-xs font-semibold text-neutral-200">Dynamic HTTP addons</h3><a href="/extensions" className="text-xs text-sky-300 underline">Install addon</a></div>
+                {addonConfig.addons.length ? <div className="flex flex-wrap gap-2">{addonConfig.addons.flatMap(addon=>(["sub","dub"] as const).map(channel=>{const server=HTTP_ADDON_PREFIX+addon.id;const chosen=selectedServer===server&&audio===channel&&!requireHindi;return <button type="button" key={server+channel} aria-pressed={chosen} className={"rounded-lg px-3.5 py-1.5 text-xs font-medium "+(chosen?"bg-white text-black":"bg-[#1e1e1e] text-neutral-300 hover:bg-[#2a2a2a]")} onClick={()=>pickServer(server,channel)}>{addon.name} · {channel.toUpperCase()}</button>}))}</div>:<p className="text-xs text-neutral-500">Install a browser-ready HTTP stream addon to resolve episodes on demand.</p>}
               </div>
               {/* SUB Channel Row */}
               <div className="flex items-center gap-3">
