@@ -6,7 +6,8 @@ import { StaticTabs } from "@/components/ui/tabs"
 import { Button } from "@/components/ui/button"
 import { RepositoriesPanel } from "./repositories-panel"
 import { LuPackageCheck, LuShoppingBasket, LuPlay } from "react-icons/lu"
-import { ANDROID_SOURCES, BUILTIN_PLAYBACK_TEST, CLASSICS_SOURCE, CLASSICS_FILM, BROWSER_SOURCES_STORAGE_KEY, installedSources, parseSource, installSource, removeSource, isHlsEpisode, type BrowserSource } from "@/browser/sources"
+import { ANDROID_SOURCES, BUILTIN_PLAYBACK_TEST, CLASSICS_SOURCE, CLASSICS_FILM, BROWSER_SOURCES_STORAGE_KEY, installedSources, parseSource, installSource, removeSource, isHlsEpisode, type BrowserSource, HTTP_ADDON_STORAGE_KEY, OPEN_ADDON_ID, OPEN_ADDON_PATH, httpAddonState, installHttpAddon, removeHttpAddon, defaultHttpAddon, parseHttpAddon, normalizeHttpManifest, readAddonJson } from "@/browser/sources"
+
 
 function PlaybackPreview({ url, hls, title }: { url: string; hls: boolean; title: string }) {
     const player = React.useRef<HTMLVideoElement>(null)
@@ -58,6 +59,7 @@ function PlaybackPreview({ url, hls, title }: { url: string; hls: boolean; title
     </div>
 }
 
+
 function InstalledCard({ source, onRemove }: { source: BrowserSource; onRemove: () => void }) {
     const [index, setIndex] = React.useState(0)
     const [preview, setPreview] = React.useState(false)
@@ -81,9 +83,11 @@ function InstalledCard({ source, onRemove }: { source: BrowserSource; onRemove: 
     </div>
 }
 
+
 export default function Page() {
     const [page,setPage] = React.useState<"installed"|"marketplace">("marketplace")
     const [sources,setSources] = React.useState(installedSources)
+    const [addons,setAddons]=React.useState(httpAddonState)
     const [message,setMessage] = React.useState("")
     const [consent,setConsent] = React.useState(false)
     const [url,setUrl] = React.useState("")
@@ -92,9 +96,9 @@ export default function Page() {
     const [classicOpen,setClassicOpen] = React.useState(false)
     const classic = CLASSICS_SOURCE.episodes[0]
     React.useEffect(() => {
-        const update = () => setSources(installedSources())
+        const update = () => {setSources(installedSources());setAddons(httpAddonState())}
         window.addEventListener("anidash-sources", update)
-        const onStorage = (event: StorageEvent) => { if (event.key === BROWSER_SOURCES_STORAGE_KEY || event.key === null) update() }
+        const onStorage = (event: StorageEvent) => { if (event.key === BROWSER_SOURCES_STORAGE_KEY || event.key === HTTP_ADDON_STORAGE_KEY || event.key === null) update() }
         window.addEventListener("storage", onStorage)
         return () => { window.removeEventListener("anidash-sources", update); window.removeEventListener("storage", onStorage) }
     }, [])
@@ -116,16 +120,13 @@ export default function Page() {
     async function importUrl() {
         try {
             if (!consent) throw Error("Confirm you have permission first.")
-            const u = new URL(url)
-            if (u.protocol !== "https:" || u.username || u.password) throw Error("Use an HTTPS manifest URL without credentials.")
+            const manifestUrl=normalizeHttpManifest(url)
             setBusy(true)
-            const r = await fetch(u.href,{ credentials:"omit", signal:AbortSignal.timeout(15000) })
-            if (!r.ok) throw Error("Manifest request failed: " + r.status)
-            const blob = await r.blob()
-            if (blob.size > 2_000_000) throw Error("Manifest exceeds 2 MB")
-            saveManifest(await blob.text())
+            const raw=await readAddonJson(manifestUrl)
+            if(raw?.version===1 && Array.isArray(raw.episodes))saveManifest(JSON.stringify(raw))
+            else {const addon=parseHttpAddon(raw,manifestUrl);installHttpAddon(addon);setAddons(httpAddonState());setMessage(addon.name+" installed. Select it in the episode player or make it the default source.");setPage("installed")}
             setUrl("")
-        } catch(e) { setMessage(e instanceof TypeError ? "Manifest could not be loaded. Check the HTTPS URL and browser CORS permissions." : e instanceof Error ? e.message : "Manifest could not be loaded.") }
+        } catch(e) { setMessage(e instanceof TypeError ? "Manifest could not be loaded. Check HTTPS and CORS permissions." : e instanceof Error ? e.message : "Manifest could not be loaded.") }
         finally { setBusy(false) }
     }
     return <><CustomLibraryBanner discrete/><PageWrapper className="p-4 sm:p-8 space-y-6">
@@ -134,6 +135,12 @@ export default function Page() {
             {name:"Marketplace",isCurrent:page==="marketplace",onClick:()=>setPage("marketplace"),iconType:LuShoppingBasket}
         ]}/>
         {message && <p role="status" className="border rounded-lg p-3">{message}</p>}
+        <section className="border rounded-xl p-5 space-y-3 bg-[--paper]">
+            <h2>Dynamic HTTP addons</h2>
+            <p className="text-sm text-[--muted]">Install a browser-ready stream addon once. The player requests each selected AniList, MAL or Kitsu episode on demand. Available content depends on the provider's authorized catalog.</p>
+            <div className="flex flex-wrap items-center gap-2"><Button intent="gray-outline" onClick={()=>{setPage(addons.addons.some(a=>a.id===OPEN_ADDON_ID)?"installed":"marketplace");setUrl(window.location.origin+OPEN_ADDON_PATH)}}>{addons.addons.some(a=>a.id===OPEN_ADDON_ID)?"Manage AniDash Open":"Use AniDash Open manifest"}</Button><a className="text-sm underline" href={OPEN_ADDON_PATH} target="_blank" rel="noreferrer">View manifest JSON</a></div>
+            <p className="text-xs text-[--muted]">AniDash Open is a reference addon with one public-domain Japanese film. It tests exact-ID lookup, not commercial anime catalog coverage.</p>
+        </section>
         <section className="space-y-4 border rounded-xl p-5 bg-[--paper]" aria-label="AniDash Classics built-in source">
             <div className="flex flex-wrap justify-between items-start gap-3">
                 <div>
@@ -166,17 +173,19 @@ export default function Page() {
             <p className="text-xs text-[--muted]">This diagnostic video is separate from anime episodes and never changes your watch history.</p>
         </section>
         {page === "installed" ? <section className="space-y-4">
+            <h2>Installed HTTP addons</h2>
+            {addons.addons.length?addons.addons.map(a=><article key={a.id} className="border rounded-xl p-4 space-y-2"><h3>{a.name}</h3><p className="text-sm text-[--muted]">HTTP stream addon · {a.version} · {addons.defaultId===a.id?"Default source":new URL(a.manifestUrl).hostname}</p><div className="flex flex-wrap gap-2 items-center"><Button intent="gray-outline" onClick={()=>{defaultHttpAddon(addons.defaultId===a.id?null:a.id);setAddons(httpAddonState())}}>{addons.defaultId===a.id?"Remove default":"Use as default"}</Button><Button intent="gray-outline" onClick={()=>{removeHttpAddon(a.id);setAddons(httpAddonState())}}>Uninstall</Button>{a.id===OPEN_ADDON_ID&&<a className="text-sm underline" href={"/entry?id=6654&episode=1&addonSource="+encodeURIComponent(a.id)+"&audio=sub"}>Play Namakura Gatana</a>}</div></article>):<p className="text-sm text-[--muted]">No HTTP addons installed yet.</p>}
             <h2>Installed browser sources</h2>
             {sources.length ? sources.map(s => <InstalledCard key={s.id} source={s} onRemove={() => { removeSource(s.id); setSources(installedSources()) }}/>) : <p>No custom sources installed. AniDash Classics and the playback test above are built in.</p>}
         </section> : <>
             <section className="border rounded-xl p-5 space-y-4">
                 <h2>Install browser source</h2>
-                <p className="text-sm text-[--muted]">Import a data-only JSON manifest containing HTTPS MP4, WebM or HLS media that you have permission to play. No executable extensions or server-side proxy.</p>
-                <label className="flex gap-2 items-center"><input type="checkbox" checked={consent} onChange={e=>setConsent(e.target.checked)}/> I have permission to access and play the media.</label>
+                <p className="text-sm text-[--muted]">Install an HTTPS Stremio-style HTTP addon manifest, or import a static JSON file. Compatible providers return browser-ready MP4, WebM or HLS streams you have permission to play. No executable scripts, torrents or proxy headers.</p>
+                <label className="flex gap-2 items-center"><input type="checkbox" checked={consent} onChange={e=>setConsent(e.target.checked)}/> I have permission to access and play the media. The selected addon receives anime and episode IDs.</label>
                 <input type="file" accept=".json,application/json" disabled={!consent || busy} onChange={e=>{void importFile(e.target.files?.[0]);e.target.value=""}}/>
-                <div className="flex flex-wrap gap-2"><input type="url" className="border rounded-lg p-2 flex-1 bg-[--paper]" value={url} onChange={e=>setUrl(e.target.value)} placeholder="HTTPS browser manifest URL"/>
+                <div className="flex flex-wrap gap-2"><input type="url" className="border rounded-lg p-2 flex-1 bg-[--paper]" value={url} onChange={e=>setUrl(e.target.value)} placeholder="HTTPS addon manifest.json URL"/>
                     <Button disabled={!consent || !url.trim() || busy} onClick={()=>void importUrl()}>{busy ? "Installing…" : "Install from URL"}</Button></div>
-                <details className="text-sm"><summary>Manifest format</summary><pre className="overflow-auto p-3 rounded bg-[--subtle]">{JSON.stringify({version:1,id:"my-licensed-source",name:"My licensed media",episodes:[{mediaId:12345,episode:1,audio:"dub",format:"mp4",url:"https://your-authorized-host.example/episode.mp4"}]},null,2)}</pre>
+                <details className="text-sm"><summary>Static JSON manifest format</summary><pre className="overflow-auto p-3 rounded bg-[--subtle]">{JSON.stringify({version:1,id:"my-licensed-source",name:"My licensed media",episodes:[{mediaId:12345,episode:1,audio:"dub",format:"mp4",url:"https://your-authorized-host.example/episode.mp4"}]},null,2)}</pre>
                     <p>Use the exact AniList media ID. Format is optional; use “hls” for HLS URLs without a .m3u8 extension, or “webm” for WebM media.</p></details>
             </section>
             <RepositoriesPanel onInstalled={() => setSources(installedSources())}/>
