@@ -5,7 +5,7 @@ import { PageWrapper } from "@/components/shared/page-wrapper"
 import { StaticTabs } from "@/components/ui/tabs"
 import { Button } from "@/components/ui/button"
 import { LuPackageCheck, LuShoppingBasket, LuPlay } from "react-icons/lu"
-import { ANDROID_SOURCES, BUILTIN_PLAYBACK_TEST, BROWSER_SOURCES_STORAGE_KEY, installedSources, parseSource, installSource, removeSource, isHlsEpisode, type BrowserSource } from "@/browser/sources"
+import { ANDROID_SOURCES, BUILTIN_PLAYBACK_TEST, CLASSICS_SOURCE, CLASSICS_FILM, BROWSER_SOURCES_STORAGE_KEY, installedSources, parseSource, installSource, removeSource, isHlsEpisode, type BrowserSource } from "@/browser/sources"
 
 function PlaybackPreview({ url, hls, title }: { url: string; hls: boolean; title: string }) {
     const player = React.useRef<HTMLVideoElement>(null)
@@ -88,6 +88,8 @@ export default function Page() {
     const [url,setUrl] = React.useState("")
     const [busy,setBusy] = React.useState(false)
     const [testOpen,setTestOpen] = React.useState(false)
+    const [classicOpen,setClassicOpen] = React.useState(false)
+    const classic = CLASSICS_SOURCE.episodes[0]
     React.useEffect(() => {
         const update = () => setSources(installedSources())
         window.addEventListener("anidash-sources", update)
@@ -131,6 +133,26 @@ export default function Page() {
             {name:"Marketplace",isCurrent:page==="marketplace",onClick:()=>setPage("marketplace"),iconType:LuShoppingBasket}
         ]}/>
         {message && <p role="status" className="border rounded-lg p-3">{message}</p>}
+        <section className="space-y-4 border rounded-xl p-5 bg-[--paper]" aria-label="AniDash Classics built-in source">
+            <div className="flex flex-wrap justify-between items-start gap-3">
+                <div>
+                    <h2>{CLASSICS_SOURCE.name}</h2>
+                    <p className="text-sm text-[--muted]">Built in · Public-domain anime</p>
+                </div>
+                <span className="rounded-full border px-3 py-1 text-sm">Installed</span>
+            </div>
+            <div className="space-y-1">
+                <h3>{CLASSICS_FILM.title}</h3>
+                <p className="text-sm text-[--muted]">{CLASSICS_FILM.credit}</p>
+            </div>
+            <div className="flex flex-wrap gap-3 items-center">
+                <Button onClick={() => setClassicOpen(v => !v)}><LuPlay className="size-4 mr-2"/>{classicOpen ? "Close preview" : "Play anime"}</Button>
+                <a className="text-sm underline" href={"/entry?id=" + classic.mediaId + "&episode=" + classic.episode + "&browserSource=" + CLASSICS_SOURCE.id + "&audio=" + classic.audio}>Open episode player</a>
+                <a className="text-sm underline text-[--muted]" href={CLASSICS_FILM.licenseUrl} target="_blank" rel="noreferrer">Source &amp; license</a>
+            </div>
+            {classicOpen && <PlaybackPreview url={classic.url} hls={false} title={CLASSICS_FILM.title}/>}
+            <p className="text-xs text-[--muted]">The curated source includes one complete historical Japanese anime, not a current commercial anime catalog.</p>
+        </section>
         <section className="space-y-3 border rounded-xl p-5 bg-[--paper]" aria-label="Built-in browser source">
             <div className="flex flex-wrap justify-between items-center gap-3">
                 <div>
@@ -144,17 +166,17 @@ export default function Page() {
         </section>
         {page === "installed" ? <section className="space-y-4">
             <h2>Installed browser sources</h2>
-            {sources.length ? sources.map(s => <InstalledCard key={s.id} source={s} onRemove={() => { removeSource(s.id); setSources(installedSources()) }}/>) : <p>No custom sources installed. The playback test above is built in.</p>}
+            {sources.length ? sources.map(s => <InstalledCard key={s.id} source={s} onRemove={() => { removeSource(s.id); setSources(installedSources()) }}/>) : <p>No custom sources installed. AniDash Classics and the playback test above are built in.</p>}
         </section> : <>
             <section className="border rounded-xl p-5 space-y-4">
                 <h2>Install browser source</h2>
-                <p className="text-sm text-[--muted]">Import a data-only JSON manifest containing HTTPS MP4 or HLS media that you have permission to play. No executable extensions or server-side proxy.</p>
+                <p className="text-sm text-[--muted]">Import a data-only JSON manifest containing HTTPS MP4, WebM or HLS media that you have permission to play. No executable extensions or server-side proxy.</p>
                 <label className="flex gap-2 items-center"><input type="checkbox" checked={consent} onChange={e=>setConsent(e.target.checked)}/> I have permission to access and play the media.</label>
                 <input type="file" accept=".json,application/json" disabled={!consent || busy} onChange={e=>{void importFile(e.target.files?.[0]);e.target.value=""}}/>
                 <div className="flex flex-wrap gap-2"><input type="url" className="border rounded-lg p-2 flex-1 bg-[--paper]" value={url} onChange={e=>setUrl(e.target.value)} placeholder="HTTPS browser manifest URL"/>
                     <Button disabled={!consent || !url.trim() || busy} onClick={()=>void importUrl()}>{busy ? "Installing…" : "Install from URL"}</Button></div>
                 <details className="text-sm"><summary>Manifest format</summary><pre className="overflow-auto p-3 rounded bg-[--subtle]">{JSON.stringify({version:1,id:"my-licensed-source",name:"My licensed media",episodes:[{mediaId:12345,episode:1,audio:"dub",format:"mp4",url:"https://your-authorized-host.example/episode.mp4"}]},null,2)}</pre>
-                    <p>Use the exact AniList media ID. Format is optional; use “hls” for HLS URLs without a .m3u8 extension.</p></details>
+                    <p>Use the exact AniList media ID. Format is optional; use “hls” for HLS URLs without a .m3u8 extension, or “webm” for WebM media.</p></details>
             </section>
             <section className="space-y-4">
                 <h2>Android-only extensions</h2>

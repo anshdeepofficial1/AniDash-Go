@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest"
-import { BUILTIN_PLAYBACK_TEST, BROWSER_SOURCE_PREFIX, isHlsEpisode, matchingBrowserEpisodes, parseSource } from "./sources"
+import { BUILTIN_PLAYBACK_TEST, CLASSICS_SOURCE, availableBrowserSources, BROWSER_SOURCE_PREFIX, isHlsEpisode, matchingBrowserEpisodes, parseSource } from "./sources"
 
 const json = (episodes: unknown[], id = "licensed") => JSON.stringify({ version: 1, id, name: "Licensed test", episodes })
 const item = { mediaId: 101, episode: 2, audio: "dub", url: "https://media.example/ep2.mp4" }
@@ -26,8 +26,14 @@ describe("browser sources", () => {
         expect(() => parseSource(json([{ ...item, audio: "other" }]))).toThrow()
         expect(() => parseSource(json([]))).toThrow("Manifest contains no episodes")
     })
+    it("includes a curated public-domain anime only for its exact media ID", () => {
+        expect(matchingBrowserEpisodes(availableBrowserSources(), 6654, 1, "sub")[0]?.sourceId).toBe(CLASSICS_SOURCE.id)
+        expect(matchingBrowserEpisodes(availableBrowserSources(), 6654, 2)).toEqual([])
+        expect(matchingBrowserEpisodes(availableBrowserSources(), 6654, 1, "dub")).toEqual([])
+    })
     it("reserves the diagnostic source and cannot map it to an anime", () => {
         expect(() => parseSource(json([item], BUILTIN_PLAYBACK_TEST.id))).toThrow()
         expect(matchingBrowserEpisodes([], 101, 2)).toEqual([])
+        expect(() => parseSource(json([item], CLASSICS_SOURCE.id))).toThrow()
     })
 })

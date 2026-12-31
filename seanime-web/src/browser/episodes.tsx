@@ -1,5 +1,5 @@
 import { episodeLoader, prepareEpisode } from "./next-episode"
-import { BROWSER_SOURCE_PREFIX, BROWSER_SOURCES_STORAGE_KEY, installedSources, matchingBrowserEpisodes, isHlsEpisode } from "./sources"
+import { BROWSER_SOURCE_PREFIX, BROWSER_SOURCES_STORAGE_KEY, availableBrowserSources, matchingBrowserEpisodes, isHlsEpisode } from "./sources"
 import { list } from "./transport"
 import { cachedEpisodeMetadata, cachedEpisodePage, loadEpisodePage, type Metadata } from "./episode-metadata-cache"
 import { installGlobalPlayerLog, playerLogText, plog } from "./player-log"
@@ -338,7 +338,7 @@ export function BrowserEpisodes({ entry, watchEpisode }: { entry: Anime_Entry; w
     const params = new URLSearchParams(window.location.search)
     const id = params.get("browserSource"), channel = params.get("audio")
     if (!id || (channel !== "sub" && channel !== "dub")) return null
-    return matchingBrowserEpisodes(installedSources(), entry.mediaId, watchEpisode, channel).find(e => e.sourceId === id) || null
+    return matchingBrowserEpisodes(availableBrowserSources(), entry.mediaId, watchEpisode, channel).find(e => e.sourceId === id) || null
   })
 
   const [selected, setSelected] = React.useState(watchEpisode || 0)
@@ -346,9 +346,9 @@ export function BrowserEpisodes({ entry, watchEpisode }: { entry: Anime_Entry; w
     requestedBrowserSource?.audio || (initial.preferences?.preferredAudio === "sub" ? "sub" : "dub")
   )
   const [selectedServer, setSelectedServer] = React.useState<string>(requestedBrowserSource?.serverId || DEFAULT_SERVER)
-  const [browserSources, setBrowserSources] = React.useState(installedSources)
+  const [browserSources, setBrowserSources] = React.useState(availableBrowserSources)
   React.useEffect(() => {
-    const refresh = () => setBrowserSources(installedSources())
+    const refresh = () => setBrowserSources(availableBrowserSources())
     window.addEventListener("anidash-sources", refresh)
     const onStorage = (event: StorageEvent) => { if (event.key === BROWSER_SOURCES_STORAGE_KEY || event.key === null) refresh() }
     window.addEventListener("storage", onStorage)
@@ -706,7 +706,7 @@ export function BrowserEpisodes({ entry, watchEpisode }: { entry: Anime_Entry; w
     if (isBrowserSelection) {
       const matches = (selectedBrowserEpisodes || []).filter(e => e.serverId === selectedServer && e.audio === audio)
       const options: StreamSource[] = [...new Map(matches.map(e => [e.url, {
-        url: e.url, server: e.sourceName, serverId: e.serverId, type: isHlsEpisode(e) ? "hls" : "mp4",
+        url: e.url, server: e.sourceName, serverId: e.serverId, type: isHlsEpisode(e) ? "hls" : e.format === "webm" ? "webm" : "mp4",
         isM3U8: isHlsEpisode(e), isDub: e.audio === "dub"
       }])).values()]
       freshLookupRequested.current = false

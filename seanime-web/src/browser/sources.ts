@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Browser sources are data only. No third-party executable code or relay.
-export type SourceEpisode = { mediaId: number; episode: number; audio: "dub" | "sub"; url: string; format?: "mp4" | "hls" }
+export type SourceEpisode = { mediaId: number; episode: number; audio: "dub" | "sub"; url: string; format?: "mp4" | "hls" | "webm" }
 export type BrowserSource = { id: string; name: string; episodes: SourceEpisode[] }
 export const BROWSER_SOURCES_STORAGE_KEY = "anidash.browser.sources.v1"
 const KEY = BROWSER_SOURCES_STORAGE_KEY
@@ -9,6 +9,17 @@ export const BUILTIN_PLAYBACK_TEST = {
     id: "anidash-playback-test",
     name: "AniDash Playback Test",
     url: "/media/anidash-playback-test-v1.mp4",
+} as const
+// Curated public-domain film; verified AniList identity and Wikimedia Commons license.
+export const CLASSICS_SOURCE: BrowserSource = {
+    id: "anidash-classics",
+    name: "AniDash Classics",
+    episodes: [{ mediaId: 6654, episode: 1, audio: "sub", format: "webm", url: "https://upload.wikimedia.org/wikipedia/commons/b/bf/Kouichi_Jun%27ichi_-_Namakura_Gatana_%281917%29_-_4-minute_restored_version.webm" }]
+}
+export const CLASSICS_FILM = {
+    title: "Namakura Gatana (1917)",
+    credit: "Jun'ichi Kōuchi · Restored silent film · Public domain",
+    licenseUrl: "https://commons.wikimedia.org/wiki/File:Kouichi_Jun%27ichi_-_Namakura_Gatana_(1917)_-_4-minute_restored_version.webm"
 } as const
 export const ANDROID_SOURCES = ["AniKoto","AnimeKai","AnimeOnsen","AnimePahe","HiAnime","Kaido","AniZone","Gojo","JustAnime"] as const
 
@@ -20,7 +31,7 @@ function https(raw: unknown) {
 }
 
 export function isHlsEpisode(episode: Pick<SourceEpisode, "url" | "format">) {
-    return episode.format === "hls" || (episode.format !== "mp4" && /\.m3u8(?:$|[?#])/i.test(episode.url))
+    return episode.format ? episode.format === "hls" : /\.m3u8(?:$|[?#])/i.test(episode.url)
 }
 
 export function parseSource(raw: string): BrowserSource {
@@ -29,12 +40,12 @@ export function parseSource(raw: string): BrowserSource {
         throw Error("Invalid browser source manifest: expected version 1 and an episodes array. Seanime scripts and Android extensions are not browser manifests.")
     }
     if (typeof x.id !== "string" || !/^[a-zA-Z0-9_-]{1,64}$/.test(x.id) ||
-        x.id === BUILTIN_PLAYBACK_TEST.id || typeof x.name !== "string" || !x.name.trim() ||
+        [BUILTIN_PLAYBACK_TEST.id, CLASSICS_SOURCE.id].includes(x.id) || typeof x.name !== "string" || !x.name.trim() ||
         x.name.length > 100 || x.episodes.length > 10000) throw Error("Invalid browser source manifest: check id, name and episode count.")
     const episodes: SourceEpisode[] = x.episodes.map((e: any) => {
         if (!e || !Number.isSafeInteger(e.mediaId) || e.mediaId <= 0 || !Number.isSafeInteger(e.episode) ||
             e.episode <= 0 || !["dub","sub"].includes(e.audio) ||
-            (e.format !== undefined && !["mp4","hls"].includes(e.format))) throw Error("Invalid episode record")
+            (e.format !== undefined && !["mp4","hls","webm"].includes(e.format))) throw Error("Invalid episode record")
         return { mediaId: e.mediaId, episode: e.episode, audio: e.audio, url: https(e.url),
             ...(e.format ? { format: e.format } : {}) }
     })
@@ -51,6 +62,10 @@ export function installedSources(): BrowserSource[] {
             try { return [parseSource(JSON.stringify({ ...value, version: 1 }))] } catch { return [] }
         })
     } catch { return [] }
+}
+
+export function availableBrowserSources(): BrowserSource[] {
+    return [CLASSICS_SOURCE, ...installedSources()]
 }
 
 export function installSource(source: BrowserSource) {
