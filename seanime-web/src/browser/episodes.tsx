@@ -1,4 +1,5 @@
 import { episodeLoader, prepareEpisode } from "./next-episode"
+import { BROWSER_SOURCE_PREFIX, BROWSER_SOURCES_STORAGE_KEY, installedSources, matchingBrowserEpisodes, isHlsEpisode } from "./sources"
 import { list } from "./transport"
 import { cachedEpisodeMetadata, cachedEpisodePage, loadEpisodePage, type Metadata } from "./episode-metadata-cache"
 import { installGlobalPlayerLog, playerLogText, plog } from "./player-log"
@@ -331,13 +332,33 @@ export function BrowserEpisodes({ entry, watchEpisode }: { entry: Anime_Entry; w
   const rows = entry.episodes || []
   const total = rows.length
   const initial = getStore()
+  // A link from the extensions page can select an exact, locally installed source.
+  const [requestedBrowserSource] = React.useState(() => {
+    if (typeof window === "undefined" || !watchEpisode) return null
+    const params = new URLSearchParams(window.location.search)
+    const id = params.get("browserSource"), channel = params.get("audio")
+    if (!id || (channel !== "sub" && channel !== "dub")) return null
+    return matchingBrowserEpisodes(installedSources(), entry.mediaId, watchEpisode, channel).find(e => e.sourceId === id) || null
+  })
 
   const [selected, setSelected] = React.useState(watchEpisode || 0)
   const [audio, setAudio] = React.useState<"dub" | "sub">(
-    initial.preferences?.preferredAudio === "sub" ? "sub" : "dub"
+    requestedBrowserSource?.audio || (initial.preferences?.preferredAudio === "sub" ? "sub" : "dub")
   )
-  const [selectedServer, setSelectedServer] = React.useState<string>(DEFAULT_SERVER)
-  const [requireHindi,setRequireHindi]=React.useState(initial.preferences?.preferredAudio === "hindi" || initial.preferences?.pairedHindiEnabled === true)
+  const [selectedServer, setSelectedServer] = React.useState<string>(requestedBrowserSource?.serverId || DEFAULT_SERVER)
+  const [browserSources, setBrowserSources] = React.useState(installedSources)
+  React.useEffect(() => {
+    const refresh = () => setBrowserSources(installedSources())
+    window.addEventListener("anidash-sources", refresh)
+    const onStorage = (event: StorageEvent) => { if (event.key === BROWSER_SOURCES_STORAGE_KEY || event.key === null) refresh() }
+    window.addEventListener("storage", onStorage)
+    return () => { window.removeEventListener("anidash-sources", refresh); window.removeEventListener("storage", onStorage) }
+  }, [])
+  const isBrowserSelection = selectedServer.startsWith(BROWSER_SOURCE_PREFIX)
+  const browserEpisodes = React.useMemo(() => matchingBrowserEpisodes(browserSources, entry.mediaId, selected), [browserSources, entry.mediaId, selected])
+  const selectedBrowserEpisodes = isBrowserSelection ? browserEpisodes : undefined
+  const browserNextAvailable = React.useMemo(() => !isBrowserSelection || matchingBrowserEpisodes(browserSources, entry.mediaId, selected + 1, audio).some(e => e.serverId === selectedServer), [isBrowserSelection, browserSources, entry.mediaId, selected, audio, selectedServer])
+  const [requireHindi,setRequireHindi]=React.useState(!requestedBrowserSource && (initial.preferences?.preferredAudio === "hindi" || initial.preferences?.pairedHindiEnabled === true))
   // Read once per episode: a background preference sync must never restart the video that is playing.
   const pairedSource = React.useMemo(() => String(getStore().preferences?.pairedSource || "").toLowerCase(), [watchEpisode])
   const [serverMap, setServerMap] = React.useState<Record<string, { sub?: boolean; dub?: boolean }>>({})
@@ -463,7 +484,7 @@ export function BrowserEpisodes({ entry, watchEpisode }: { entry: Anime_Entry; w
     plog("advance-stream", hideServer ? "hide" : "keep")
     failedStreams.current.add(failedUrl)
     const failed = streamsRef.current.find(s => s.url === failedUrl)
-    if (hideServer && failed && failed.type !== "embed") markServerDead(failed.server)
+    if (hideServer && failed && failed.type !== "embed" && !failed.serverId?.startsWith(BROWSER_SOURCE_PREFIX)) markServerDead(failed.server)
     const sameLanguage = (s: StreamSource) => {
       if (!failed) return false
       if (failed.lang || s.lang) return failed.lang === s.lang
@@ -681,6 +702,30 @@ export function BrowserEpisodes({ entry, watchEpisode }: { entry: Anime_Entry; w
     setCaptionText("")
     skippedSegments.current.clear()
 
+    // Explicitly selected browser manifests are resolved locally. Never send their IDs/URLs to provider APIs.
+    if (isBrowserSelection) {
+      const matches = (selectedBrowserEpisodes || []).filter(e => e.serverId === selectedServer && e.audio === audio)
+      const options: StreamSource[] = [...new Map(matches.map(e => [e.url, {
+        url: e.url, server: e.sourceName, serverId: e.serverId, type: isHlsEpisode(e) ? "hls" : "mp4",
+        isM3U8: isHlsEpisode(e), isDub: e.audio === "dub"
+      }])).values()]
+      freshLookupRequested.current = false
+      forcedEmbed.current = null
+      startupBegan.current = Date.now()
+      failureLog.current = []
+      failedStreams.current.clear()
+      stillResolving.current = false
+      waitingForMoreSources.current = false
+      setSourceReport(null)
+      streamsRef.current = options
+      setStreams(options)
+      setActiveStream(options[0] || null)
+      setPlaybackRevision(n => n + 1)
+      setIsLoadingStream(false)
+      if (!options.length) setError("This installed browser source has no matching " + audio.toUpperCase() + " entry for episode " + selected + ". Choose another authorized source or import the correct episode.")
+      return () => { live = false }
+    }
+
     // Fetch server availability map in background
     fetch(`/api/justanime?action=servers&id=${entry.mediaId}&episode=${selected}&category=${audio}`)
       .then(r => r.json())
@@ -800,7 +845,7 @@ export function BrowserEpisodes({ entry, watchEpisode }: { entry: Anime_Entry; w
       live = false
       stillResolving.current = false
     }
-  }, [entry.mediaId, selected, audio, selectedServer, watchMode, resolveNonce,requireHindi,pairedSource])
+  }, [entry.mediaId, selected, audio, selectedServer, watchMode, resolveNonce, requireHindi, pairedSource, isBrowserSelection, selectedBrowserEpisodes])
 
   // Resolve URLs early, then actually load the next episode near the end.
   // With an ending marker, the next-episode preview follows the outro: count down when the outro finishes.
@@ -809,12 +854,12 @@ export function BrowserEpisodes({ entry, watchEpisode }: { entry: Anime_Entry; w
   const nearEnd=duration>0&&(duration-currentTime<=10||(nextTrigger>0?currentTime>=nextTrigger:duration-currentTime<=30))
   const warmWindow=duration>0&&(duration-currentTime<=65||!!outro&&currentTime>=Math.max(0,outro.start-35))
   React.useEffect(()=>{
-    if(!watchMode||!selected||selected>=total||requireHindi||activeStream?.type==="embed"||!autoNext||currentTime<20)return
+    if(!watchMode||!selected||selected>=total||requireHindi||isBrowserSelection||activeStream?.type==="embed"||!autoNext||currentTime<20)return
     const urls=streamUrlsFor(entry.mediaId,m.idMal||"",selected+1,audio,selectedServer||DEFAULT_SERVER,[m.title?.english,m.title?.romaji].filter(Boolean) as string[],{year:m.seasonYear||m.startDate?.year,eps:m.episodes,fmt:m.format})
     urls.forEach(url=>void cachedJson(url))
-  },[watchMode,selected,total,audio,selectedServer,requireHindi,autoNext,currentTime>=20,activeStream?.type])
+  },[watchMode,selected,total,audio,selectedServer,requireHindi,isBrowserSelection,autoNext,currentTime>=20,activeStream?.type])
   React.useEffect(()=>{
-    if(!watchMode||!warmWindow||selected>=total||!autoNext||requireHindi||activeStream?.type==="embed")return
+    if(!watchMode||!warmWindow||selected>=total||!autoNext||requireHindi||isBrowserSelection||activeStream?.type==="embed")return
     const controller=new AbortController()
     setNextReady(false);setNextDeferred(false);setNextFailed(false)
     const urls=streamUrlsFor(entry.mediaId,m.idMal||"",selected+1,audio,selectedServer||DEFAULT_SERVER,[m.title?.english,m.title?.romaji].filter(Boolean) as string[],{year:m.seasonYear||m.startDate?.year,eps:m.episodes,fmt:m.format})
@@ -839,7 +884,7 @@ export function BrowserEpisodes({ entry, watchEpisode }: { entry: Anime_Entry; w
     }
     void prepare()
     return()=>controller.abort()
-  },[watchMode,warmWindow,selected,total,audio,selectedServer,autoNext,requireHindi,activeStream?.type,warmRevision])
+  },[watchMode,warmWindow,selected,total,audio,selectedServer,autoNext,requireHindi,isBrowserSelection,activeStream?.type,warmRevision])
   React.useEffect(()=>{if(!nextReady)return;const timer=window.setTimeout(()=>{setNextReady(false);setWarmRevision(v=>v+1)},Math.max(0,38000-(Date.now()-(warmNext.current?.at||Date.now()))));return()=>clearTimeout(timer)},[nextReady,selected,audio,selectedServer])
   // Filler / recap flags (Jikan, via /api/episode-metadata?filler=1): loaded one page of 100 episodes at a time, cached locally.
   const [fillers,setFillers]=React.useState<FillerMap>({})
@@ -887,8 +932,8 @@ export function BrowserEpisodes({ entry, watchEpisode }: { entry: Anime_Entry; w
     return{from:selected+1,end,count:end-selected,canon:end<total&&known?end+1:null,reachesLatest:end>=total,known}
   })()
   const goNext=()=>{if(nextRun){setFillerDismissed(false);setFillerAsk(true);return}openEpisode(selected+1)}
-  const showFiller=!!nextRun&&!requireHindi&&activeStream?.type!=="embed"&&!fillerDismissed&&(fillerAsk||(autoNext&&!nextCanceled&&(nearEnd||episodeEnded)))
-  const showNext=watchMode&&autoNext&&selected<total&&!nextCanceled&&!requireHindi&&activeStream?.type!=="embed"&&(nearEnd||episodeEnded)&&!nextRun
+  const showFiller=!!nextRun&&!requireHindi&&activeStream?.type!=="embed"&&!fillerDismissed&&(fillerAsk||(autoNext&&browserNextAvailable&&!nextCanceled&&(nearEnd||episodeEnded)))
+  const showNext=watchMode&&autoNext&&browserNextAvailable&&selected<total&&!nextCanceled&&!requireHindi&&activeStream?.type!=="embed"&&(nearEnd||episodeEnded)&&!nextRun
   // Relayed streams are prepared when opened, so they can start the countdown too; after the video ends, go on regardless.
   const nextCanStart=nextReady||nextDeferred||episodeEnded
   React.useEffect(()=>{
@@ -911,9 +956,9 @@ export function BrowserEpisodes({ entry, watchEpisode }: { entry: Anime_Entry; w
 
   // Playback & HLS setup
   React.useEffect(() => {
-    setError("")
     const el = video.current
     if (!el || !activeStream?.url || !selected) return
+    setError("")
     if (activeStream.type === "embed") {
       // Partner iframe players handle their own playback.
       mountedMediaEpisode.current = selected
@@ -1634,6 +1679,7 @@ export function BrowserEpisodes({ entry, watchEpisode }: { entry: Anime_Entry; w
   React.useEffect(() => {
     let live = true
     setLangEmbeds([])
+    if (isBrowserSelection) return
     const t = m.title?.english || m.title?.romaji || ""
     if (!t || !selected) return
     const qs = "id=" + m.id + "&kind=" + (m.format === "MOVIE" ? "movie" : "tv") + "&episode=" + selected + "&title=" + encodeURIComponent(t) + "&alt=" + encodeURIComponent(m.title?.romaji || "") + "&total=" + (m.episodes || 0) + "&syn=" + encodeURIComponent(((m.synonyms || []) as string[]).filter(x => /[A-Za-z]/.test(x)).slice(0, 4).join("|"))
@@ -1647,7 +1693,7 @@ export function BrowserEpisodes({ entry, watchEpisode }: { entry: Anime_Entry; w
       })
       .catch(() => {if(live&&requireHindi&&watchMode){setError("Hindi source unavailable. Choose SUB or DUB explicitly to continue.");setIsLoadingStream(false)}})
     return () => { live = false }
-  }, [m.id, selected,requireHindi,watchMode])
+  }, [m.id, selected, requireHindi, watchMode, isBrowserSelection])
   function externalGroups() {
     const ep = selected || 1
     const mal = m.idMal
@@ -1694,7 +1740,7 @@ export function BrowserEpisodes({ entry, watchEpisode }: { entry: Anime_Entry; w
     if (watchMode) record(true)
     setAudio(channel)
     setSelectedServer(serverKey)
-    if (activeStream?.type === "embed") setResolveNonce(n => n + 1)
+    if (activeStream?.type === "embed" || serverKey.startsWith(BROWSER_SOURCE_PREFIX)) setResolveNonce(n => n + 1)
     const s = getStore()
     saveStore({ ...s, preferences: { ...s.preferences, preferredAudio: channel } })
   }
@@ -2309,7 +2355,7 @@ export function BrowserEpisodes({ entry, watchEpisode }: { entry: Anime_Entry; w
                 if (mediaAccessDenied.current) return
                 playbackStarted.current = true
                 autoRetries.current.n = 0
-                if (activeStream && activeStream.type !== "embed") rememberGoodServer(activeStream.isDub ? "dub" : "sub", activeStream.server)
+                if (activeStream && activeStream.type !== "embed" && !activeStream.serverId?.startsWith(BROWSER_SOURCE_PREFIX)) rememberGoodServer(activeStream.isDub ? "dub" : "sub", activeStream.server)
                 if (hlsInstance.current) {
                   hlsInstance.current.config.maxMaxBufferLength = PLAYER_BUFFER_TARGET
                   hlsInstance.current.config.maxBufferLength = PLAYER_BUFFER_TARGET
@@ -2550,6 +2596,21 @@ export function BrowserEpisodes({ entry, watchEpisode }: { entry: Anime_Entry; w
               </div>
 
               <div className="flex flex-wrap items-center gap-2 text-xs text-neutral-400"><span className="rounded-md border border-neutral-700 px-2 py-1">Current source: {activeStream?.server||"Not selected"}</span>{pairedSource&&<span>Android preference: {pairedSource}</span>}{requireHindi&&<span>Hindi preferred</span>}<button type="button" className="rounded-md border border-neutral-700 px-2 py-1 hover:bg-neutral-800" onClick={()=>{const t=playerLogText();(navigator.clipboard?.writeText(t)||Promise.reject()).then(()=>setPlayerNotice("Playback log copied."),()=>setPlayerNotice("Could not copy the log."))}}>Copy playback log</button></div>
+              <div className="space-y-2 border-b border-neutral-800 pb-3">
+                <div className="flex flex-wrap justify-between items-center gap-2">
+                  <h3 className="text-xs font-semibold text-neutral-200">Installed browser sources</h3>
+                  <a href="/extensions" className="text-xs text-sky-300 underline">Manage sources</a>
+                </div>
+                {browserEpisodes.length ? <div className="flex flex-wrap gap-2">
+                  {[...new Map(browserEpisodes.map(e => [e.serverId + ":" + e.audio, e])).values()].map(e => {
+                    const selectedSource = selectedServer === e.serverId && audio === e.audio && !requireHindi
+                    return <button key={e.serverId + ":" + e.audio} type="button" aria-pressed={selectedSource} onClick={() => pickServer(e.serverId, e.audio)}
+                      className={"rounded-lg px-3.5 py-1.5 text-xs font-medium " + (selectedSource ? "bg-white text-black" : "bg-[#1e1e1e] text-neutral-300 hover:bg-[#2a2a2a]")}>
+                      {e.sourceName} · {e.audio.toUpperCase()}
+                    </button>
+                  })}
+                </div> : <p className="text-xs text-neutral-500">No installed source matches this episode.</p>}
+              </div>
               {/* SUB Channel Row */}
               <div className="flex items-center gap-3">
                 <div className="flex items-center gap-1.5 text-xs font-bold text-neutral-300 w-14 shrink-0">
