@@ -4,6 +4,7 @@ import { CustomLibraryBanner } from "@/app/(main)/_features/anime-library/_conta
 import { PageWrapper } from "@/components/shared/page-wrapper"
 import { StaticTabs } from "@/components/ui/tabs"
 import { Button } from "@/components/ui/button"
+import { RepositoriesPanel } from "./repositories-panel"
 import { LuPackageCheck, LuShoppingBasket, LuPlay } from "react-icons/lu"
 import { ANDROID_SOURCES, BUILTIN_PLAYBACK_TEST, CLASSICS_SOURCE, CLASSICS_FILM, BROWSER_SOURCES_STORAGE_KEY, installedSources, parseSource, installSource, removeSource, isHlsEpisode, type BrowserSource } from "@/browser/sources"
 
@@ -178,6 +179,7 @@ export default function Page() {
                 <details className="text-sm"><summary>Manifest format</summary><pre className="overflow-auto p-3 rounded bg-[--subtle]">{JSON.stringify({version:1,id:"my-licensed-source",name:"My licensed media",episodes:[{mediaId:12345,episode:1,audio:"dub",format:"mp4",url:"https://your-authorized-host.example/episode.mp4"}]},null,2)}</pre>
                     <p>Use the exact AniList media ID. Format is optional; use “hls” for HLS URLs without a .m3u8 extension, or “webm” for WebM media.</p></details>
             </section>
+            <RepositoriesPanel onInstalled={() => setSources(installedSources())}/>
             <section className="space-y-4">
                 <h2>Android-only extensions</h2>
                 <p className="text-[--muted]">These require their native Android/Dart extension runtime. They cannot be installed in a browser.</p>
