@@ -325,6 +325,8 @@
     }
   },
   "rewrites": [
+    {"source":"/addons/anidash-open/manifest.json","destination":"/api/episode-map?addon=manifest"},
+    {"source":"/addons/anidash-open/stream/:type/:id","destination":"/api/episode-map?addon=stream&type=:type&id=:id"},
     {
       "source": "/api/device-pair/devices/:deviceId",
       "destination": "/api/auth-config?pair=device-revoke&deviceId=:deviceId"
