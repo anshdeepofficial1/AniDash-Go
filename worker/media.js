@@ -20,7 +20,11 @@ export const ALLOWED_HOSTS = [
   "megacloud.blog", "megacloud.tv", "rapid-cloud.co", "rapid-cloud.ru",
   "vidnest.fun", "norami.top", "kryntal.top", "akirax.buzz", "vid-tube.site",
   "mega-cloud.top", "animetsu.cc", "animetsu.live", "animetsu.net",
-  "owocdn.top", "uwucdn.top", "padorupado.ru", "roburnt10.store"
+  "owocdn.top", "uwucdn.top", "padorupado.ru", "roburnt10.store",
+  // Server-extension CDNs (Miruro: AniKoto -> MegaPlay / VidPlay).
+  "vidtube.site", "crystaldrift.world", "mistyhorizon.world", "emeralddrift.world",
+  "nekotube.cc", "imgnex.top", "theforgottenchapter.org", "veloxcdn.team",
+  "hianimetv.ch", "mysubsplay.com"
 ];
 const STREAM_PROXY_HOST = "neko.justanime.to";
 const MAX_TOKEN_LENGTH = 6000;
@@ -42,7 +46,7 @@ export function allowedHost(hostname) {
 // trusted by chain: providers serve segments from rotating CDN hosts that cannot be listed in advance.
 // They still must be public HTTPS hosts (no IPs, ports, userinfo, local names, or this Worker itself).
 // Bump when the Worker changes, so /health shows which code is actually deployed.
-export const WORKER_VERSION = "2026-12-13-chain-segments-empty-fallback";
+export const WORKER_VERSION = "2026-12-31-chain-segments-extension-cdn-hosts";
 
 export function publicHost(hostname) {
   const host = String(hostname || "").toLowerCase();
@@ -165,8 +169,17 @@ function upstreamHeaders(target, request, hls, custom = {}) {
   const isJustAnime = host === "neko.justanime.to" || host.endsWith(".justanime.to") || host.endsWith(".echovideo.to");
   const isKwik = /^kwik\./i.test(host) || host.endsWith(".kwik.cx");
   const isAnimex = host.endsWith(".animex.one") || host.endsWith(".megavid.se");
+  const isMegaplayCdn = host === "megaplay.buzz" || host.endsWith(".megaplay.buzz") ||
+    host.endsWith(".nexabloom.top") || host.endsWith(".nekotube.cc") ||
+    host.endsWith(".imgnex.top") || host.endsWith(".theforgottenchapter.org") ||
+    host.endsWith(".veloxcdn.team") || host.endsWith(".hianimetv.ch") ||
+    host.endsWith(".mysubsplay.com");
+  const isVidtubeCdn = host === "vidtube.site" || host.endsWith(".vidtube.site") ||
+    host.endsWith(".crystaldrift.world") || host.endsWith(".mistyhorizon.world") ||
+    host.endsWith(".emeralddrift.world");
   const referer = custom.referer ||
-    (isJustAnime ? "https://justanime.to/" : isAnimex ? "https://animex.one/" : isKwik ? "https://kwik.cx/" : "https://" + host + "/");
+    (isJustAnime ? "https://justanime.to/" : isAnimex ? "https://animex.one/" : isKwik ? "https://kwik.cx/" :
+      isMegaplayCdn ? "https://megaplay.buzz/" : isVidtubeCdn ? "https://vidtube.site/" : "https://" + host + "/");
   let origin = custom.origin;
   if (!origin) { try { origin = new URL(referer).origin; } catch (_) { origin = "https://" + host; } }
   const isNexabloom = host === "nexabloom.top" || host.endsWith(".nexabloom.top");

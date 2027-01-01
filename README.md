@@ -13,18 +13,19 @@ A standalone responsive anime discovery and streaming PWA. This repository is se
 
 ## Built-in streaming providers
 
-These three fixed source integrations are included. Viewers do not install or import extensions.
+These three fixed source integrations are included, plus the built-in **Miruro server extension**. Viewers do not install or import third-party executable extensions; the browser never runs remote scripts.
 
 - **JustAnime** — Uses AniList numeric IDs as the canonical anime IDs, matching the Android provider. Search and paginated episode requests use the same API contract as the Android source. Automatic playback races Momo, the default endpoint, Zoko, Gigi and Neko; direct API and relay requests now race rather than waiting for a full timeout.
 - **HiAnime (legacy/best-effort)** — retains the Android app's legacy API and VidNest resolver. Numeric AniList IDs are validated correctly, and AniList/AniZip episode mapping is used even when another provider has already returned an episode list. The original HiAnime operation announced its goodbye in March 2026; similarly named current domains are not assumed to be official replacements.
 - **AniKoto** — uses the current `AniKotoAPI` search and episode contract where available, with legacy website mirrors and Kwik extraction as compatibility paths. If AniKoto's session/AJAX endpoints fail, AniDash constructs its documented MegaPlay, AniXo and Megavid iframe URLs locally from AniList/MAL IDs, so the shared hosted AniKoto API is not a single point of failure.
+- **Miruro server extension** — first-party native adapter in `server/extensions.js`. It resolves AniKoto servers to MegaPlay (AES-encrypted source payloads, signed CDN master URLs) and VidPlay through AniKoto's AJAX chain, with SUB/DUB, subtitles and intro/outro markers. It is enabled and set as the default source on first visit; manage it on the Extensions page. No third-party browser code is loaded or executed.
 
 ## Playback and media relay
 
 - Player defaults to English DUB and resolves JustAnime, HiAnime and AniKoto in parallel. Direct HLS/MP4 sources are preferred, with iframe players used as a fallback after a short grace period. SUB remains available as a manual choice. AniKoto constructs its partner iframe URLs locally without waiting on the shared API. JustAnime and HiAnime can use AniList episode-number mappings when their own episode APIs are down.
 - SUB/DUB, server and provider changes clear old failure state and start a fresh resolution.
 - MP4/HLS playback, native HLS on Safari/iPhone, hls.js on supported browsers, iframe-based partner players, subtitles and intro/outro skip metadata.
-- Same-origin `/api/media` relay is restricted to an explicit list of source/CDN hosts. JustAnime follows the same two-hop `neko.justanime.to/m3u8-proxy` flow as the Android web relay; the relay carries safe `Referer`, `Origin`, `User-Agent` and `Accept` headers through HLS master playlists, child playlists, segments and keys. Other built-in providers use the restricted direct relay. Signed media responses are not cached.
+- Same-origin `/api/media` relay is restricted to an explicit list of source/CDN hosts, shared by `api/media.js` and `api/justanime.js` via `server/media-hosts.js` and mirrored in `worker/media.js`. JustAnime follows the same two-hop `neko.justanime.to/m3u8-proxy` flow as the Android web relay; the relay carries safe `Referer`, `Origin`, `User-Agent` and `Accept` headers through HLS master playlists, child playlists, segments and keys. Server-extension CDNs (MegaPlay and VidPlay families) are proxied directly with their required referer headers, including subtitle tracks. Other built-in providers use the restricted direct relay. Signed media responses are not cached.
 - The player has a Retry all built-in sources action after a provider failure. Web settings let users choose preferred SUB/DUB, quality, source priority, subtitles, intro skip, appearance and layout.
 
 Provider sites and their APIs are third-party services. Their availability, domains, response formats, anti-bot protections, CDN hosts and browser restrictions can change. A catalogue or stream URL response does not guarantee that the browser can play it. No site can guarantee that every episode is available while upstream services refuse requests.
@@ -47,7 +48,7 @@ The app calls the AniList GraphQL API for discovery and anime information. AniLi
 
 ## API routes
 
-- `/api/justanime` — JustAnime search, full episode list, server catalogue and source resolution.
+- `/api/justanime` — JustAnime search, full episode list, server catalogue and source resolution. Also serves the server-extension registry (`?action=extensions`) and on-demand extension streams/subtitles (`?action=extension&ext=miruro&id=<AniList>&episode=<n>&category=sub|dub`).
 - `/api/hianime` — legacy HiAnime search/episodes/server/source route and best-effort VidNest resolver.
 - `/api/episode-map` — standalone AniList-to-episode metadata mapping via Ani-Zip, independent of the legacy HiAnime API.
 - `/api/anikoto` — AniKoto search, paginated episode data, Kwik extraction and partner-embed fallback.

@@ -8,6 +8,7 @@ After: provider video → **Cloudflare Worker `anidashgo-media`** → browser. V
 * `server/media-sign.js` – mints the tokens on Vercel. `api/justanime.js` (also feeds Animetsu), `api/hianime.js`, `api/anikoto.js` use it when configured.
 * Embedded-player sources (MegaPlay/Megavid/AniXo iframes) never used `/api/media`; they load directly from the provider and are unchanged. Device pairing, sessions, Redis and the encryption key are untouched.
 * Bandwidth hygiene: next-episode pre-warm is skipped for any relayed stream (Vercel `/api/media` or Worker `/m?t=`), so unwatched episodes are not downloaded (builds on PR #31).
+* Server extensions: the built-in Miruro adapter resolves streams to MegaPlay (`megaplay.buzz`, `*.nexabloom.top`, `*.nekotube.cc`, `*.imgnex.top`, `*.theforgottenchapter.org`, `*.veloxcdn.team`, `*.hianimetv.ch`) and VidPlay (`vidtube.site`, `*.crystaldrift.world`, `*.mistyhorizon.world`, `*.emeralddrift.world`), plus subtitles on `*.mysubsplay.com`. These hosts are in both `server/media-hosts.js` and the Worker allow-list. The Worker/Legacy proxy injects the required default referer (`https://megaplay.buzz/` for MegaPlay and subtitles, `https://vidtube.site/` for VidPlay) when no explicit `Referer` is supplied; `/api/justanime`-returned URLs already carry explicit safe headers. If you deploy the Worker, redeploy it after pulling this allow-list change.
 
 ## Manual steps (about 5 minutes)
 1. Generate a long random value (e.g. `openssl rand -base64 48`). This is `MEDIA_SIGNING_KEY`.

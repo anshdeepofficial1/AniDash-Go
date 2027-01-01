@@ -1,9 +1,11 @@
 import { gatewayFetch, gatewayConfigured } from "../server/gateway.js";
 import { providerHealth } from "../server/provider-health.js";
 import { signedMediaUrl } from "../server/media-sign.js";
+import { allowedMediaHost } from "../server/media-hosts.js";
 import { animetsuStreams } from "../server/animetsu.js";
 import { hindiHandler } from "../server/hindi.js";
 import { titleLogoHandler } from "../server/title-logo.js";
+import { listExtensions, extensionById, resolveExtensionStreams } from "../server/extensions.js";
 const API = "https://core.justanime.to/api";
 const SITE = "https://justanime.to";
 const UA = "Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36";
@@ -246,21 +248,11 @@ async function relayPath(path) {
   catch { throw new Error("JustAnime upstream returned an invalid response"); }
 }
 
-function mediaUrl(req, raw, isHls, playbackHeaders = {}) {
+function mediaUrl(req, raw, isHls, playbackHeaders = {}, options = {}) {
   try {
     const target = new URL(String(raw));
-    if (target.protocol !== "https:") return String(raw);
-    const allowed = [
-      "neko.justanime.to", "core.justanime.to", "justanime.to",
-      "nexabloom.top", "give6beforegtav.site",
-      "megaplay.buzz", "zokoanime.video", "animegg.org", "vidcache.net",
-      "echovideo.to", "megavid.se", "animex.one",
-      "kwik.cx", "kwik.si", "kwik.to", "kwik.li",
-      "megacloud.blog", "megacloud.tv", "rapid-cloud.co", "rapid-cloud.ru",
-      "vidnest.fun", "norami.top", "kryntal.top", "akirax.buzz", "vid-tube.site",
-      "mega-cloud.top", "animetsu.cc", "animetsu.live", "animetsu.net", "roburnt10.store"
-    ];
-    if (!allowed.some(host => target.hostname === host || target.hostname.endsWith("." + host))) {
+    if (target.protocol !== "https:" || target.username || target.password) return String(raw);
+    if (!allowedMediaHost(target.hostname)) {
       return target.toString();
     }
 
@@ -275,7 +267,7 @@ function mediaUrl(req, raw, isHls, playbackHeaders = {}) {
       }
     }
 
-    const useNativeJustAnimeProxy = [
+    const useNativeJustAnimeProxy = options.nativeProxy !== false && [
       "neko.justanime.to", "nexabloom.top", "give6beforegtav.site"
     ].some(domain => target.hostname === domain || target.hostname.endsWith("." + domain));
 
@@ -606,6 +598,81 @@ export default async function handler(req, res) {
       return send(res, 200, { checkedAt: new Date().toISOString(), report }, "no-store");
     }
     if (action === "health") return providerHealth(req, res);
+    if (action === "extensions") {
+      return send(res, 200, { version: 1, extensions: listExtensions() }, "public, s-maxage=300, stale-while-revalidate=600");
+    }
+    if (action === "extension") {
+      const extension = extensionById(String(req.query.ext || "miruro"));
+      if (!extension) return send(res, 404, { error: "Unknown extension" });
+      const animeId = String(req.query.id || "");
+      const episode = String(req.query.episode || req.query.episodeId || "");
+      if (!/^\d{1,12}$/.test(animeId) || !/^\d{1,5}(?:\.\d{1,3})?$/.test(episode) || Number(episode) <= 0) {
+        return send(res, 400, { error: "Valid anime ID and episode number are required" });
+      }
+      const category = req.query.category === "dub" ? "dub" : "sub";
+      const malId = /^\d{1,12}$/.test(String(req.query.malId || req.query.mal || "")) ? String(req.query.malId || req.query.mal) : undefined;
+      const titles = [req.query.title, req.query.alt]
+        .map(value => String(value || "").trim().slice(0, 140))
+        .filter(Boolean);
+      let result;
+      try {
+        result = await resolveExtensionStreams(extension.id, {
+          anilistId: Number(animeId),
+          malId,
+          titles,
+          episode: Number(episode),
+          category,
+          signal: AbortSignal.timeout(25000)
+        });
+      } catch (error) {
+        const timedOut = error?.name === "TimeoutError" || error?.name === "AbortError" || /timed out|aborted/i.test(String(error?.message || ""));
+        return send(res, timedOut ? 504 : 502, {
+          error: timedOut ? extension.name + " took too long to answer." : String(error?.message || extension.name + " stream lookup failed")
+        }, "no-store");
+      }
+      const resolvedCategory = result.category === "dub" ? "dub" : "sub";
+      const sources = result.sources.map(source => ({
+        url: mediaUrl(req, source.url, true, source.headers, { nativeProxy: false }),
+        originalUrl: source.url,
+        quality: source.quality || "Auto",
+        server: source.server,
+        serverId: "ext:" + extension.id,
+        type: "hls",
+        isM3U8: true,
+        isDub: resolvedCategory === "dub",
+        ...(source.audioLanguage ? { audioLanguage: source.audioLanguage } : {})
+      }));
+      const trackReferer = result.referer || result.sources?.[0]?.referer || "https://megaplay.buzz/";
+      let trackOrigin = "https://megaplay.buzz";
+      try { trackOrigin = new URL(trackReferer).origin; } catch { /* keep default */ }
+      const tracks = (Array.isArray(result.tracks) ? result.tracks : []).map(track => {
+        const headers = {
+          Referer: trackReferer,
+          Origin: trackOrigin,
+          "User-Agent": UA,
+          Accept: "*/*"
+        };
+        return {
+          url: mediaUrl(req, track.file, false, headers, { nativeProxy: false }),
+          label: track.label,
+          kind: "captions",
+          default: !!track.default
+        };
+      }).filter(track => typeof track.url === "string" && track.url.length > 0);
+      return send(res, 200, {
+        extension: extension.id,
+        name: extension.name,
+        category: resolvedCategory,
+        requestedCategory: category,
+        audioFallback: resolvedCategory !== category,
+        server: extension.name,
+        serverId: "ext:" + extension.id,
+        sources,
+        tracks,
+        intro: result.intro || null,
+        outro: result.outro || null
+      }, "no-store");
+    }
     if (action === "animetsu") {
       const animeId = String(req.query.id || "");
       const episode = String(req.query.episode || "");

@@ -1,43 +1,9 @@
-const ALLOWED_HOSTS = new Set([
-  "neko.justanime.to",
-  "core.justanime.to",
-  "justanime.to",
-  "nexabloom.top",
-  "give6beforegtav.site",
-  "megaplay.buzz",
-  "zokoanime.video",
-  "animegg.org",
-  "vidcache.net",
-  "echovideo.to",
-  "megavid.se",
-  "animex.one",
-  "kwik.cx",
-  "kwik.si",
-  "kwik.to",
-  "kwik.li",
-  "megacloud.blog",
-  "megacloud.tv",
-  "rapid-cloud.co",
-  "rapid-cloud.ru",
-  "vidnest.fun",
-  "norami.top",
-  "kryntal.top",
-  "akirax.buzz",
-  "vid-tube.site",
-  "mega-cloud.top",
-  "animetsu.cc",
-  "animetsu.live",
-  "animetsu.net",
-  "owocdn.top",
-  "uwucdn.top",
-  "padorupado.ru",
-  "roburnt10.store"
-]);
+import { allowedMediaHost } from "../server/media-hosts.js";
+
 const STREAM_PROXY_HOST = "neko.justanime.to";
 
 function allowedHost(hostname) {
-  const host = String(hostname || "").toLowerCase();
-  return [...ALLOWED_HOSTS].some(domain => host === domain || host.endsWith("." + domain));
+  return allowedMediaHost(hostname);
 }
 
 function safeTarget(raw) {
@@ -64,7 +30,17 @@ function headersFor(target, req, custom = {}) {
   const isJustAnime = target.hostname === "neko.justanime.to" || target.hostname.endsWith(".justanime.to") || target.hostname.endsWith(".echovideo.to");
   const isKwik = /^kwik\./i.test(target.hostname) || target.hostname.endsWith(".kwik.cx");
   const isAnimex = target.hostname.endsWith(".animex.one") || target.hostname.endsWith(".megavid.se");
-  const referer = custom.referer || custom.Referer || (isJustAnime ? "https://justanime.to/" : isAnimex ? "https://animex.one/" : isKwik ? "https://kwik.cx/" : "https://" + target.hostname + "/");
+  const host = target.hostname;
+  const isMegaplayCdn = host === "megaplay.buzz" || host.endsWith(".megaplay.buzz") ||
+    host.endsWith(".nexabloom.top") || host.endsWith(".nekotube.cc") ||
+    host.endsWith(".imgnex.top") || host.endsWith(".theforgottenchapter.org") ||
+    host.endsWith(".veloxcdn.team") || host.endsWith(".hianimetv.ch") ||
+    host.endsWith(".mysubsplay.com");
+  const isVidtubeCdn = host === "vidtube.site" || host.endsWith(".vidtube.site") ||
+    host.endsWith(".crystaldrift.world") || host.endsWith(".mistyhorizon.world") ||
+    host.endsWith(".emeralddrift.world");
+  const referer = custom.referer || custom.Referer || (isJustAnime ? "https://justanime.to/" : isAnimex ? "https://animex.one/" : isKwik ? "https://kwik.cx/" :
+    isMegaplayCdn ? "https://megaplay.buzz/" : isVidtubeCdn ? "https://vidtube.site/" : "https://" + target.hostname + "/");
   const origin = custom.origin || custom.Origin || (() => {
     try { return new URL(referer).origin; } catch { return "https://" + target.hostname; }
   })();
@@ -191,12 +167,31 @@ function rewritePlaylist(playlist, baseUrl, publicBase, headers = {}, useExterna
 
 async function pipeBody(response, res) {
   if (!response.body) return res.end();
+  let stream;
   try {
     const { Readable } = await import("node:stream");
-    Readable.fromWeb(response.body).pipe(res);
+    stream = Readable.fromWeb(response.body);
   } catch (_) {
-    res.end(Buffer.from(await response.arrayBuffer()));
+    // The web stream was not consumed yet, so the buffered fallback is safe here.
+    try { res.end(Buffer.from(await response.arrayBuffer())); } catch { if (!res.writableEnded) res.end(); }
+    return;
   }
+  await new Promise(resolve => {
+    let settled = false;
+    const finish = () => { if (!settled) { settled = true; resolve(); } };
+    const abort = () => {
+      try { stream.destroy(); } catch {}
+      finish();
+    };
+    if (typeof res.once === "function") res.once("close", abort);
+    stream.on("error", () => {
+      if (typeof res.destroy === "function") res.destroy();
+      else if (!res.writableEnded) res.end();
+      finish();
+    });
+    stream.on("end", finish);
+    stream.pipe(res);
+  });
 }
 
 export default async function handler(req, res) {

@@ -1,5 +1,6 @@
 import { episodeLoader, prepareEpisode } from "./next-episode"
 import { BROWSER_SOURCE_PREFIX, BROWSER_SOURCES_STORAGE_KEY, availableBrowserSources, matchingBrowserEpisodes, isHlsEpisode, HTTP_ADDON_STORAGE_KEY, HTTP_ADDON_PREFIX, httpAddonState, resolveHttpAddon } from "./sources"
+import { clearExtensionClientCache, EXTENSION_PREFIX, EXTENSION_STORAGE_KEY, availableExtensions, defaultExtension, extensionState, resolveExtension, type ExtensionResult } from "./extensions"
 import { list } from "./transport"
 import { cachedEpisodeMetadata, cachedEpisodePage, loadEpisodePage, type Metadata } from "./episode-metadata-cache"
 import { installGlobalPlayerLog, playerLogText, plog } from "./player-log"
@@ -40,6 +41,7 @@ type StreamSource = {
   isM3U8?: boolean
   isDub?: boolean
   lang?: string
+  audioLanguage?: string
 }
 
 
@@ -342,32 +344,48 @@ export function BrowserEpisodes({ entry, watchEpisode }: { entry: Anime_Entry; w
   })
 
   const [addonConfig,setAddonConfig]=React.useState(httpAddonState)
+  const [extensionConfig,setExtensionConfig]=React.useState(extensionState)
   const [requestedAddon]=React.useState(()=>{
     if(typeof window==="undefined"||!watchEpisode)return null
     const p=new URLSearchParams(window.location.search),a=httpAddonState().addons.find(x=>x.id===p.get("addonSource")),channel=p.get("audio")
     return a?{id:a.id,audio:channel==="sub"?"sub" as const:channel==="dub"?"dub" as const:undefined}:null
   })
+  const [requestedExtension]=React.useState(()=>{
+    if(typeof window==="undefined"||!watchEpisode)return null
+    const p=new URLSearchParams(window.location.search),id=(p.get("extensionSource")||"").toLowerCase(),channel=p.get("audio")
+    const ext=extensionState().catalog.find(x=>x.id===id)
+    return ext?{id:ext.id,audio:channel==="sub"?"sub" as const:channel==="dub"?"dub" as const:undefined}:null
+  })
   const hindiPreferred=initial.preferences?.preferredAudio==="hindi"||initial.preferences?.pairedHindiEnabled===true
-  const initialAddonId=requestedAddon?.id||(!hindiPreferred?addonConfig.defaultId:null)
+  const initialAddonId=requestedAddon?.id||(!hindiPreferred&&!requestedExtension?addonConfig.defaultId:null)
+  const initialExtensionId=requestedExtension?.id||(!hindiPreferred&&!initialAddonId?defaultExtension(extensionConfig)?.id:null)
   const [selected, setSelected] = React.useState(watchEpisode || 0)
   const [audio, setAudio] = React.useState<"dub" | "sub">(
-    requestedBrowserSource?.audio || requestedAddon?.audio || (initial.preferences?.preferredAudio === "sub" ? "sub" : "dub")
+    requestedBrowserSource?.audio || requestedAddon?.audio || requestedExtension?.audio || (initial.preferences?.preferredAudio === "sub" ? "sub" : "dub")
   )
-  const [selectedServer, setSelectedServer] = React.useState<string>(requestedBrowserSource?.serverId || (initialAddonId ? HTTP_ADDON_PREFIX + initialAddonId : DEFAULT_SERVER))
+  const [selectedServer, setSelectedServer] = React.useState<string>(
+    requestedBrowserSource?.serverId ||
+    (requestedExtension ? EXTENSION_PREFIX + requestedExtension.id : initialAddonId ? HTTP_ADDON_PREFIX + initialAddonId : initialExtensionId ? EXTENSION_PREFIX + initialExtensionId : DEFAULT_SERVER)
+  )
   const [browserSources, setBrowserSources] = React.useState(availableBrowserSources)
   React.useEffect(() => {
-    const refresh = () => {setBrowserSources(availableBrowserSources());setAddonConfig(httpAddonState())}
+    const refresh = () => {setBrowserSources(availableBrowserSources());setAddonConfig(httpAddonState());setExtensionConfig(extensionState())}
     window.addEventListener("anidash-sources", refresh)
-    const onStorage = (event: StorageEvent) => { if (event.key === BROWSER_SOURCES_STORAGE_KEY || event.key === HTTP_ADDON_STORAGE_KEY || event.key === null) refresh() }
+    const onStorage = (event: StorageEvent) => { if (event.key === BROWSER_SOURCES_STORAGE_KEY || event.key === HTTP_ADDON_STORAGE_KEY || event.key === EXTENSION_STORAGE_KEY || event.key === null) refresh() }
     window.addEventListener("storage", onStorage)
     return () => { window.removeEventListener("anidash-sources", refresh); window.removeEventListener("storage", onStorage) }
   }, [])
   const isDynamicSelection=selectedServer.startsWith(HTTP_ADDON_PREFIX)
-  const isBrowserSelection = selectedServer.startsWith(BROWSER_SOURCE_PREFIX)||isDynamicSelection
+  const isExtensionSelection=selectedServer.startsWith(EXTENSION_PREFIX)
+  const isBrowserSelection = selectedServer.startsWith(BROWSER_SOURCE_PREFIX)||isDynamicSelection||isExtensionSelection
   const selectedHttpAddon=isDynamicSelection?addonConfig.addons.find(a=>HTTP_ADDON_PREFIX+a.id===selectedServer):undefined
+  const selectedExtension=isExtensionSelection?extensionConfig.catalog.find(e=>EXTENSION_PREFIX+e.id===selectedServer):undefined
+  const selectedExtensionId=selectedExtension?.id||""
+  const selectedExtensionEnabled=!!selectedExtension&&!!extensionConfig.installed[selectedExtension.id]?.enabled
+  const enabledExtensions = React.useMemo(() => availableExtensions(extensionConfig), [extensionConfig])
   const browserEpisodes = React.useMemo(() => matchingBrowserEpisodes(browserSources, entry.mediaId, selected), [browserSources, entry.mediaId, selected])
-  const selectedBrowserEpisodes = isBrowserSelection && !isDynamicSelection ? browserEpisodes : undefined
-  const browserNextAvailable = React.useMemo(() => !isBrowserSelection || isDynamicSelection || matchingBrowserEpisodes(browserSources, entry.mediaId, selected + 1, audio).some(e => e.serverId === selectedServer), [isBrowserSelection, isDynamicSelection, browserSources, entry.mediaId, selected, audio, selectedServer])
+  const selectedBrowserEpisodes = selectedServer.startsWith(BROWSER_SOURCE_PREFIX) ? browserEpisodes : undefined
+  const browserNextAvailable = React.useMemo(() => !isBrowserSelection || isDynamicSelection || isExtensionSelection || matchingBrowserEpisodes(browserSources, entry.mediaId, selected + 1, audio).some(e => e.serverId === selectedServer), [isBrowserSelection, isDynamicSelection, isExtensionSelection, browserSources, entry.mediaId, selected, audio, selectedServer])
   const [requireHindi,setRequireHindi]=React.useState(!requestedBrowserSource && !requestedAddon && hindiPreferred)
   // Read once per episode: a background preference sync must never restart the video that is playing.
   const pairedSource = React.useMemo(() => String(getStore().preferences?.pairedSource || "").toLowerCase(), [watchEpisode])
@@ -489,12 +507,13 @@ export function BrowserEpisodes({ entry, watchEpisode }: { entry: Anime_Entry; w
   const streamsRef = React.useRef<StreamSource[]>([])
   const stillResolving = React.useRef(false)
   const waitingForMoreSources = React.useRef(false)
+  const builtInFallback = React.useRef<null | (() => void)>(null)
   streamsRef.current = streams
   const advanceStream = React.useCallback((failedUrl: string, hideServer = true): boolean => {
     plog("advance-stream", hideServer ? "hide" : "keep")
     failedStreams.current.add(failedUrl)
     const failed = streamsRef.current.find(s => s.url === failedUrl)
-    if (hideServer && failed && failed.type !== "embed" && !failed.serverId?.startsWith(BROWSER_SOURCE_PREFIX) && !failed.serverId?.startsWith(HTTP_ADDON_PREFIX)) markServerDead(failed.server)
+    if (hideServer && failed && failed.type !== "embed" && !failed.serverId?.startsWith(BROWSER_SOURCE_PREFIX) && !failed.serverId?.startsWith(HTTP_ADDON_PREFIX) && !failed.serverId?.startsWith(EXTENSION_PREFIX)) markServerDead(failed.server)
     const sameLanguage = (s: StreamSource) => {
       if (!failed) return false
       if (failed.lang || s.lang) return failed.lang === s.lang
@@ -506,6 +525,16 @@ export function BrowserEpisodes({ entry, watchEpisode }: { entry: Anime_Entry; w
       setError("")
       setPlayerNotice("That source failed. Switching to " + (next.server || "the next source") + "…")
       setActiveStream(next)
+      return true
+    }
+    // Extension streams exhausted: fall back to the built-in providers instead of stopping.
+    const fallback = builtInFallback.current
+    if (fallback && failed && failed.serverId?.startsWith(EXTENSION_PREFIX)) {
+      builtInFallback.current = null
+      waitingForMoreSources.current = false
+      setError("")
+      setPlayerNotice("Extension streams failed. Trying built-in servers…")
+      fallback()
       return true
     }
     // Other providers may still be loading; resume automatically when they arrive.
@@ -629,6 +658,7 @@ export function BrowserEpisodes({ entry, watchEpisode }: { entry: Anime_Entry; w
     setAccessDenied(false)
     setActiveStream(null)
     setStreams([])
+    builtInFallback.current = null
     setTracks([])
     setSegments(EMPTY_SEGMENTS)
     setNextReady(false);setNextDeferred(false);setNextCount(3);setNextCanceled(false);setNextFailed(false);setEpisodeEnded(false);setSuggestions([]);transitioned.current=false
@@ -726,6 +756,224 @@ export function BrowserEpisodes({ entry, watchEpisode }: { entry: Anime_Entry; w
       }).catch(e=>{if(live&&!controller.signal.aborted){setIsLoadingStream(false);setError(addon.name+": "+(e instanceof Error?e.message:"Stream discovery failed."))}})}
       return ()=>{live=false;controller.abort()}
     }
+    // Built-in providers (JustAnime, HiAnime, AniKoto, Animetsu). Also used as the
+    // safety net when an extension cannot answer or its streams fail.
+    function startBuiltInResolution() {
+      if (!live) return
+      builtInFallback.current = null
+      forcedEmbed.current = null
+      startupBegan.current = Date.now()
+      failureLog.current = []
+      failedStreams.current.clear()
+      setSourceReport(null)
+      streamsRef.current = []
+      stillResolving.current = true
+      waitingForMoreSources.current = false
+      setStreams([])
+      setActiveStream(null)
+      setIsLoadingStream(true)
+      setError("")
+      setTracks([])
+      setSegments(EMPTY_SEGMENTS)
+
+      // Fetch server availability map in background
+      fetch(`/api/justanime?action=servers&id=${entry.mediaId}&episode=${selected}&category=${audio}`)
+        .then(r => r.json())
+        .then(d => {
+          if (live && d?.serverMap) setServerMap(d.serverMap)
+        })
+        .catch(() => {})
+
+      const freshLookup = freshLookupRequested.current
+      freshLookupRequested.current = false
+      // An explicit retry must not reuse cached source URLs that just failed.
+      // In-flight lookups still deduplicate to avoid sending duplicate requests.
+      const getJson = (url: string) => cachedJson(url, freshLookup ? 0 : undefined)
+
+      // Collect every candidate source (all JustAnime servers, HiAnime, AniKoto direct
+      // sources and the MegaPlay/Megavid/AniXo embeds). The first provider in priority
+      // order that answers starts playback; the rest are appended as they arrive so the
+      // player can fail over automatically.
+      async function resolveStreams() {
+        const serverParam = isExtensionSelection ? "auto" : (selectedServer || DEFAULT_SERVER)
+        const mal = m.idMal || ""
+        let activated = false
+        let gotMeta = false
+        const forced = forcedEmbed.current
+        forcedEmbed.current = null
+        if (forced) {
+          // The viewer picked an embed player from the other language row.
+          activated = true
+          setStreams([forced])
+          streamsRef.current = [forced]
+          setActiveStream(forced)
+          setIsLoadingStream(false)
+        }
+
+        const add = (data: any) => {
+          if (!live || !data) return
+          const incoming: StreamSource[] = []
+          for (const src of Array.isArray(data.sources) ? data.sources : []) {
+            if (src?.url && src.isDub === (audio === "dub")) incoming.push(src)
+          }
+          // External iframe players are never selected automatically: AniDash's own player always comes first.
+          if (!incoming.length) return
+          if (!gotMeta && Array.isArray(data.sources) && data.sources.length) {
+            gotMeta = true
+            setTracks(Array.isArray(data.tracks) ? data.tracks : [])
+            setSegments({ intro: parseSkipInterval(data.intro), outro: parseSkipInterval(data.outro) })
+          }
+          incoming.splice(0, incoming.length, ...byServerRank(incoming))
+          setStreams(prev => {
+            const known = new Set(prev.map(x => x.url))
+            return byServerRank([...prev, ...incoming.filter(x => !known.has(x.url))])
+          })
+          streamsRef.current = byServerRank([...streamsRef.current, ...incoming.filter(x => !streamsRef.current.some(k => k.url === x.url))])
+          if (!activated) {
+            activated = true
+            setActiveStream(preferLastGood(incoming, audio) || incoming[0])
+            setIsLoadingStream(false)
+          } else if (waitingForMoreSources.current) {
+            const next = incoming.find(x => !failedStreams.current.has(x.url))
+            if (next) {
+              waitingForMoreSources.current = false
+              setError("")
+              setActiveStream(next)
+            }
+          }
+        }
+
+        const prepared = warmNext.current
+        if (!freshLookup && !activated && prepared?.episode === selected && prepared.audio === audio && prepared.server === selectedServer && Date.now() - prepared.at < 45000) {
+          add(prepared.data)
+          warmNext.current = null
+        }
+        streamErrors.clear()
+        // Resolve once per selection. Explicit retry is available; do not repeat a whole failed batch.
+        if (live) {
+          const urls = streamUrlsFor(entry.mediaId, mal, selected, audio, serverParam, [m.title?.english, m.title?.romaji].filter(Boolean) as string[], { year: m.seasonYear || m.startDate?.year, eps: m.episodes, fmt: m.format });
+          if (["hianime","anikoto","justanime","animetsu"].includes(pairedSource)) urls.sort((a,b)=>Number(b.includes("/api/"+pairedSource+"?")||b.includes("action="+pairedSource+"&"))-Number(a.includes("/api/"+pairedSource+"?")||a.includes("action="+pairedSource+"&")))
+          const jobs = urls.map(getJson)
+          // All providers run in parallel. The preferred server gets a short head start (so Momo stays the
+          // default), but a slow or dead provider never holds playback back: whoever answers first plays.
+          const tagged = jobs.map((job, index) => job.then(data => ({ index, data })))
+          const remaining = new Set(tagged.map((_, index) => index))
+          const grace = new Promise<null>(resolve => window.setTimeout(() => resolve(null), 1200))
+          const first = await Promise.race([tagged[0], grace])
+          if (first) { remaining.delete(0); add(first.data) }
+          while (remaining.size) {
+            const result = await Promise.race([...remaining].map(index => tagged[index]))
+            remaining.delete(result.index)
+            add(result.data)
+          }
+        }
+
+        if (!live) return
+        stillResolving.current = false
+        if (!activated) {
+          setIsLoadingStream(false)
+          setSourceReport([...streamErrors].map(([key, reason]) => ({
+            name: key.includes("animetsu") ? "Animetsu" : key.includes("anikoto") ? "AniKoto" : key.includes("hianime") ? "HiAnime" : "JustAnime",
+            reason: friendlyReason(reason)
+          })))
+          setError(`AniDash's built-in servers can't play ${audio.toUpperCase()} Episode ${selected} right now.`)
+        } else if (waitingForMoreSources.current) {
+          waitingForMoreSources.current = false
+          setError("All available sources failed for this episode. Try SUB/DUB or another server." + (failureLog.current.length ? " [" + failureLog.current.join(" | ") + "]" : ""))
+        }
+      }
+
+      plog("resolve", "ep" + selected + " " + audio + (selectedServer ? " server=" + selectedServer : "") + " nonce=" + resolveNonce)
+      resolveStreams()
+    }
+
+    // Server-backed extensions resolve on demand through the AniDash API.
+    if (isExtensionSelection) {
+      const controller = new AbortController()
+      const freshExtensionLookup = freshLookupRequested.current
+      freshLookupRequested.current = false
+      forcedEmbed.current = null
+      startupBegan.current = Date.now()
+      failureLog.current = []
+      failedStreams.current.clear()
+      stillResolving.current = false
+      waitingForMoreSources.current = false
+      setSourceReport(null)
+      streamsRef.current = []
+      setStreams([])
+      setActiveStream(null)
+      if (freshExtensionLookup) clearExtensionClientCache()
+      const fallbackState: { fn: (() => void) | null } = { fn: null }
+      if (!selectedExtension || !extensionConfig.installed[selectedExtension.id]?.enabled) {
+        setPlayerNotice("This extension is not enabled. Trying built-in servers…")
+        freshLookupRequested.current = true
+        startBuiltInResolution()
+      } else {
+        const ext = selectedExtension
+        const fallbackToBuiltIn = (reason: string) => {
+          if (!live || controller.signal.aborted) return
+          plog("extension-fallback", reason)
+          setPlayerNotice(ext.name + " couldn't provide this episode. Trying built-in servers…")
+          freshLookupRequested.current = true
+          startBuiltInResolution()
+        }
+        const applyExtensionResult = (result: ExtensionResult) => {
+          if (!live || controller.signal.aborted) return
+          const resolvedIsDub = result.category ? result.category === "dub" : audio === "dub"
+          const options: StreamSource[] = result.sources
+            .filter(s => s.isDub === resolvedIsDub)
+            .map(s => ({
+              url: s.url,
+              originalUrl: s.originalUrl,
+              quality: s.quality,
+              server: s.server,
+              serverId: s.serverId,
+              type: "hls",
+              isM3U8: true,
+              isDub: s.isDub,
+              ...(s.audioLanguage ? { audioLanguage: s.audioLanguage } : {})
+            }))
+          if (!options.length) { fallbackToBuiltIn("no " + audio.toUpperCase() + " streams"); return }
+          if (resolvedIsDub !== (audio === "dub")) {
+            setPlayerNotice(ext.name + " has no " + audio.toUpperCase() + " for episode " + selected + ". Playing " + (resolvedIsDub ? "English DUB" : "Japanese SUB") + " instead.")
+          }
+          streamsRef.current = options
+          setStreams(options)
+          setTracks(result.tracks.map(t => ({ url: t.url, label: t.label, kind: t.kind })))
+          setSegments({ intro: result.intro, outro: result.outro })
+          setActiveStream(preferLastGood(options, resolvedIsDub ? "dub" : "sub") || options[0])
+          setPlaybackRevision(n => n + 1)
+          setIsLoadingStream(false)
+          setError("")
+          fallbackState.fn = () => { if (live) startBuiltInResolution() }
+          builtInFallback.current = fallbackState.fn
+        }
+        const prepared = warmNext.current
+        if (!freshExtensionLookup && prepared?.episode === selected && prepared.audio === audio && prepared.server === selectedServer && Date.now() - prepared.at < 45000 && prepared.data?.extension === ext.id) {
+          warmNext.current = null
+          applyExtensionResult(prepared.data as ExtensionResult)
+        } else {
+          void resolveExtension(ext, {
+            anilistId: entry.mediaId,
+            malId: m.idMal,
+            episode: selected,
+            title: m.title?.english || m.title?.romaji || undefined,
+            alt: m.title?.english && m.title?.romaji ? m.title.romaji : undefined
+          }, audio, controller.signal).then(result => {
+            if (!live || controller.signal.aborted) return
+            applyExtensionResult(result)
+          }).catch(e => {
+            if (!live || controller.signal.aborted) return
+            fallbackToBuiltIn(e instanceof Error ? e.message : "stream discovery failed")
+          })
+        }
+      }
+      return () => {
+        live = false
+        controller.abort()
+        if (fallbackState.fn && builtInFallback.current === fallbackState.fn) builtInFallback.current = null
+      }
+    }
     // Explicitly selected static manifests are resolved locally.
     if (isBrowserSelection) {
       const matches = (selectedBrowserEpisodes || []).filter(e => e.serverId === selectedServer && e.audio === audio)
@@ -749,127 +997,13 @@ export function BrowserEpisodes({ entry, watchEpisode }: { entry: Anime_Entry; w
       if (!options.length) setError("This installed browser source has no matching " + audio.toUpperCase() + " entry for episode " + selected + ". Choose another authorized source or import the correct episode.")
       return () => { live = false }
     }
-
-    // Fetch server availability map in background
-    fetch(`/api/justanime?action=servers&id=${entry.mediaId}&episode=${selected}&category=${audio}`)
-      .then(r => r.json())
-      .then(d => {
-        if (live && d?.serverMap) setServerMap(d.serverMap)
-      })
-      .catch(() => {})
-
-    const freshLookup = freshLookupRequested.current
-    freshLookupRequested.current = false
-    // An explicit retry must not reuse cached source URLs that just failed.
-    // In-flight lookups still deduplicate to avoid sending duplicate requests.
-    const getJson = (url: string) => cachedJson(url, freshLookup ? 0 : undefined)
-
-    // Collect every candidate source (all JustAnime servers, HiAnime, AniKoto direct
-    // sources and the MegaPlay/Megavid/AniXo embeds). The first provider in priority
-    // order that answers starts playback; the rest are appended as they arrive so the
-    // player can fail over automatically.
-    async function resolveStreams() {
-      const serverParam = selectedServer || DEFAULT_SERVER
-      const mal = m.idMal || ""
-      let activated = false
-      let gotMeta = false
-      const forced = forcedEmbed.current
-      forcedEmbed.current = null
-      if (forced) {
-        // The viewer picked an embed player from the other language row.
-        activated = true
-        setStreams([forced])
-        streamsRef.current = [forced]
-        setActiveStream(forced)
-        setIsLoadingStream(false)
-      }
-
-      const add = (data: any) => {
-        if (!live || !data) return
-        const incoming: StreamSource[] = []
-        for (const src of Array.isArray(data.sources) ? data.sources : []) {
-          if (src?.url && src.isDub === (audio === "dub")) incoming.push(src)
-        }
-        // External iframe players are never selected automatically: AniDash's own player always comes first.
-        if (!incoming.length) return
-        if (!gotMeta && Array.isArray(data.sources) && data.sources.length) {
-          gotMeta = true
-          setTracks(Array.isArray(data.tracks) ? data.tracks : [])
-          setSegments({ intro: parseSkipInterval(data.intro), outro: parseSkipInterval(data.outro) })
-        }
-        incoming.splice(0, incoming.length, ...byServerRank(incoming))
-        setStreams(prev => {
-          const known = new Set(prev.map(x => x.url))
-          return byServerRank([...prev, ...incoming.filter(x => !known.has(x.url))])
-        })
-        streamsRef.current = byServerRank([...streamsRef.current, ...incoming.filter(x => !streamsRef.current.some(k => k.url === x.url))])
-        if (!activated) {
-          activated = true
-          setActiveStream(preferLastGood(incoming, audio) || incoming[0])
-          setIsLoadingStream(false)
-        } else if (waitingForMoreSources.current) {
-          const next = incoming.find(x => !failedStreams.current.has(x.url))
-          if (next) {
-            waitingForMoreSources.current = false
-            setError("")
-            setActiveStream(next)
-          }
-        }
-      }
-
-      const prepared=warmNext.current
-      if(!freshLookup&&!activated&&prepared?.episode===selected&&prepared.audio===audio&&prepared.server===selectedServer&&Date.now()-prepared.at<45000){add(prepared.data);warmNext.current=null}
-      streamErrors.clear()
-      // Resolve once per selection. Explicit retry is available; do not repeat a whole failed batch.
-      if (live) {
-        const urls = streamUrlsFor(entry.mediaId, mal, selected, audio, serverParam, [m.title?.english, m.title?.romaji].filter(Boolean) as string[], { year: m.seasonYear || m.startDate?.year, eps: m.episodes, fmt: m.format });
-        if (["hianime","anikoto","justanime","animetsu"].includes(pairedSource)) urls.sort((a,b)=>Number(b.includes("/api/"+pairedSource+"?")||b.includes("action="+pairedSource+"&"))-Number(a.includes("/api/"+pairedSource+"?")||a.includes("action="+pairedSource+"&")))
-        const jobs=urls.map(getJson)
-        // All providers run in parallel. The preferred server gets a short head start (so Momo stays the
-        // default), but a slow or dead provider never holds playback back: whoever answers first plays.
-        const tagged = jobs.map((job, index) => job.then(data => ({ index, data })))
-        const remaining = new Set(tagged.map((_, index) => index))
-        const grace = new Promise<null>(resolve => window.setTimeout(() => resolve(null), 1200))
-        const first = await Promise.race([tagged[0], grace])
-        if (first) { remaining.delete(0); add(first.data) }
-        while (remaining.size) {
-          const result = await Promise.race([...remaining].map(index => tagged[index]))
-          remaining.delete(result.index)
-          add(result.data)
-        }
-      }
-
-      if (!live) return
-      stillResolving.current = false
-      if (!activated) {
-        setIsLoadingStream(false)
-        setSourceReport([...streamErrors].map(([key, reason]) => ({
-          name: key.includes("animetsu") ? "Animetsu" : key.includes("anikoto") ? "AniKoto" : key.includes("hianime") ? "HiAnime" : "JustAnime",
-          reason: friendlyReason(reason)
-        })))
-        setError(`AniDash's built-in servers can't play ${audio.toUpperCase()} Episode ${selected} right now.`)
-      } else if (waitingForMoreSources.current) {
-        waitingForMoreSources.current = false
-        setError("All available sources failed for this episode. Try SUB/DUB or another server." + (failureLog.current.length ? " [" + failureLog.current.join(" | ") + "]" : ""))
-      }
-    }
-
-    startupBegan.current = Date.now()
-    failureLog.current = []
-    setSourceReport(null)
-    failedStreams.current.clear()
-    streamsRef.current = []
-    plog("resolve", "ep" + selected + " " + audio + (selectedServer ? " server=" + selectedServer : "") + " nonce=" + resolveNonce)
-    stillResolving.current = true
-    waitingForMoreSources.current = false
-    setStreams([])
-    setActiveStream(null)
-    resolveStreams()
+    startBuiltInResolution()
     return () => {
       live = false
       stillResolving.current = false
+      builtInFallback.current = null
     }
-  }, [entry.mediaId, selected, audio, selectedServer, watchMode, resolveNonce, requireHindi, pairedSource, isBrowserSelection, isDynamicSelection, selectedBrowserEpisodes, selectedHttpAddon, m.idMal, m.format])
+  }, [entry.mediaId, selected, audio, selectedServer, watchMode, resolveNonce, requireHindi, pairedSource, isBrowserSelection, isDynamicSelection, isExtensionSelection, selectedBrowserEpisodes, selectedHttpAddon, selectedExtensionId, selectedExtensionEnabled, m.idMal, m.format])
 
   // Resolve URLs early, then actually load the next episode near the end.
   // With an ending marker, the next-episode preview follows the outro: count down when the outro finishes.
@@ -883,9 +1017,40 @@ export function BrowserEpisodes({ entry, watchEpisode }: { entry: Anime_Entry; w
     urls.forEach(url=>void cachedJson(url))
   },[watchMode,selected,total,audio,selectedServer,requireHindi,isBrowserSelection,autoNext,currentTime>=20,activeStream?.type])
   React.useEffect(()=>{
-    if(!watchMode||!warmWindow||selected>=total||!autoNext||requireHindi||isBrowserSelection||activeStream?.type==="embed")return
+    if(!watchMode||!warmWindow||selected>=total||!autoNext||requireHindi||activeStream?.type==="embed")return
+    if(isBrowserSelection&&!isExtensionSelection)return
     const controller=new AbortController()
     setNextReady(false);setNextDeferred(false);setNextFailed(false)
+    if(isExtensionSelection){
+      const ext=selectedExtension
+      if(!ext||!extensionConfig.installed[ext.id]?.enabled)return
+      const nextEpisode=selected+1
+      void (async()=>{
+        try{
+          const result=await resolveExtension(ext,{
+            anilistId:entry.mediaId,
+            malId:m.idMal,
+            episode:nextEpisode,
+            title:m.title?.english||m.title?.romaji||undefined,
+            alt:m.title?.english&&m.title?.romaji?m.title.romaji:undefined
+          },audio,controller.signal)
+          if(controller.signal.aborted)return
+          if(!result.sources.length){setNextFailed(true);return}
+          for(const source of result.sources.slice(0,2)){
+            if(controller.signal.aborted)return
+            if(await prepareEpisode({url:source.url,type:"hls",isM3U8:true},controller.signal)){
+              if(controller.signal.aborted)return
+              warmNext.current={episode:nextEpisode,audio,server:selectedServer,at:Date.now(),data:result}
+              setNextReady(true);return
+            }
+          }
+          if(!controller.signal.aborted)setNextFailed(true)
+        }catch{
+          if(!controller.signal.aborted)setNextFailed(true)
+        }
+      })()
+      return()=>controller.abort()
+    }
     const urls=streamUrlsFor(entry.mediaId,m.idMal||"",selected+1,audio,selectedServer||DEFAULT_SERVER,[m.title?.english,m.title?.romaji].filter(Boolean) as string[],{year:m.seasonYear||m.startDate?.year,eps:m.episodes,fmt:m.format})
     async function prepare(){
       const pending=urls.map((url,index)=>cachedJson(url).then(data=>({index,data})))
@@ -908,7 +1073,7 @@ export function BrowserEpisodes({ entry, watchEpisode }: { entry: Anime_Entry; w
     }
     void prepare()
     return()=>controller.abort()
-  },[watchMode,warmWindow,selected,total,audio,selectedServer,autoNext,requireHindi,isBrowserSelection,activeStream?.type,warmRevision])
+  },[watchMode,warmWindow,selected,total,audio,selectedServer,autoNext,requireHindi,isBrowserSelection,isExtensionSelection,selectedExtensionId,selectedExtensionEnabled,activeStream?.type,warmRevision])
   React.useEffect(()=>{if(!nextReady)return;const timer=window.setTimeout(()=>{setNextReady(false);setWarmRevision(v=>v+1)},Math.max(0,38000-(Date.now()-(warmNext.current?.at||Date.now()))));return()=>clearTimeout(timer)},[nextReady,selected,audio,selectedServer])
   // Filler / recap flags (Jikan, via /api/episode-metadata?filler=1): loaded one page of 100 episodes at a time, cached locally.
   const [fillers,setFillers]=React.useState<FillerMap>({})
@@ -1102,11 +1267,40 @@ export function BrowserEpisodes({ entry, watchEpisode }: { entry: Anime_Entry; w
         (/\.m3u8(?:$|[?#])/i.test(streamUrl) || /hls|mpegurl|m3u8/.test(mime)))
 
     if (isHls && Hls.isSupported()) {
+      // DUB and SUB can share one HLS master with separate audio renditions
+      // (MegaPlay serves Japanese, English and German tracks together).
+      const desiredAudioLanguage = String(activeStream.audioLanguage || (audio === "dub" ? "en" : "ja")).toLowerCase()
+      const audioTrackMatches = (track: any, lang: string) => {
+        const code = String(track?.lang || "").toLowerCase()
+        const name = String(track?.name || "").toLowerCase()
+        if (code === lang || code.startsWith(lang + "-") || code.startsWith(lang + "_")) return true
+        if (lang === "en") return /\benglish\b/.test(name)
+        if (lang === "ja") return /\b(japanese|jpn)\b/.test(name)
+        if (lang === "hi") return /\bhindi\b/.test(name)
+        return false
+      }
+      let audioFallbackNoted = false
+      const applyPreferredAudio = () => {
+        if (!live || !hls) return
+        const list = hls.audioTracks || []
+        // Muxed single-track streams need no switching.
+        if (list.length < 2) return
+        const wanted = list.findIndex((track: any) => audioTrackMatches(track, desiredAudioLanguage))
+        if (wanted >= 0) {
+          if (hls.audioTrack !== wanted) hls.audioTrack = wanted
+          return
+        }
+        if (audioFallbackNoted) return
+        audioFallbackNoted = true
+        const label = desiredAudioLanguage === "en" ? "English audio" : desiredAudioLanguage === "ja" ? "Japanese audio" : desiredAudioLanguage.toUpperCase() + " audio"
+        setPlayerNotice(label + " isn't included in this stream; using its default audio.")
+      }
       hls = new Hls({
         loader: episodeLoader(false),
         enableWorker: true,
         lowLatencyMode: false,
         startFragPrefetch: true,
+        audioPreference: { lang: desiredAudioLanguage },
         manifestLoadingMaxRetry: 1,
         manifestLoadingRetryDelay: 400,
         manifestLoadingTimeOut: 8000,
@@ -1118,8 +1312,10 @@ export function BrowserEpisodes({ entry, watchEpisode }: { entry: Anime_Entry; w
         fragLoadingTimeOut: 12000
       })
       hlsInstance.current = hls
+      hls.on(Hls.Events.AUDIO_TRACKS_UPDATED, applyPreferredAudio)
       hls.on(Hls.Events.MANIFEST_PARSED, () => {
         if (!live || !hls) return
+        applyPreferredAudio()
         setHlsLevels(hls.levels.map((level, index) => ({ index, label: level.height ? level.height + "p" : Math.round(level.bitrate / 1000) + " kbps" })))
         const target=Number(String(initial.preferences?.pairedQuality||"").match(/^(\d+)p$/i)?.[1]);if(target){const idx=hls.levels.findIndex(l=>l.height===target);if(idx>=0){hls.currentLevel=idx;setQualityLevel(idx)}else setPlayerNotice("Preferred "+target+"p unavailable; using Auto quality.")}
       })
@@ -1226,7 +1422,7 @@ export function BrowserEpisodes({ entry, watchEpisode }: { entry: Anime_Entry; w
       el.removeAttribute("src")
       el.load()
     }
-  }, [activeStream?.url, selected, playbackRevision, advanceStream])
+  }, [activeStream?.url, activeStream?.audioLanguage, selected, playbackRevision, advanceStream])
 
   React.useEffect(() => {
     if (activeStream?.type !== "embed" || externalNoticeShown) return
@@ -1764,7 +1960,7 @@ export function BrowserEpisodes({ entry, watchEpisode }: { entry: Anime_Entry; w
     if (watchMode) record(true)
     setAudio(channel)
     setSelectedServer(serverKey)
-    if (activeStream?.type === "embed" || serverKey.startsWith(BROWSER_SOURCE_PREFIX) || serverKey.startsWith(HTTP_ADDON_PREFIX)) setResolveNonce(n => n + 1)
+    if (activeStream?.type === "embed" || serverKey.startsWith(BROWSER_SOURCE_PREFIX) || serverKey.startsWith(HTTP_ADDON_PREFIX) || serverKey.startsWith(EXTENSION_PREFIX)) setResolveNonce(n => n + 1)
     const s = getStore()
     saveStore({ ...s, preferences: { ...s.preferences, preferredAudio: channel } })
   }
@@ -2379,7 +2575,7 @@ export function BrowserEpisodes({ entry, watchEpisode }: { entry: Anime_Entry; w
                 if (mediaAccessDenied.current) return
                 playbackStarted.current = true
                 autoRetries.current.n = 0
-                if (activeStream && activeStream.type !== "embed" && !activeStream.serverId?.startsWith(BROWSER_SOURCE_PREFIX) && !activeStream.serverId?.startsWith(HTTP_ADDON_PREFIX)) rememberGoodServer(activeStream.isDub ? "dub" : "sub", activeStream.server)
+                if (activeStream && activeStream.type !== "embed" && !activeStream.serverId?.startsWith(BROWSER_SOURCE_PREFIX) && !activeStream.serverId?.startsWith(HTTP_ADDON_PREFIX) && !activeStream.serverId?.startsWith(EXTENSION_PREFIX)) rememberGoodServer(activeStream.isDub ? "dub" : "sub", activeStream.server)
                 if (hlsInstance.current) {
                   hlsInstance.current.config.maxMaxBufferLength = PLAYER_BUFFER_TARGET
                   hlsInstance.current.config.maxBufferLength = PLAYER_BUFFER_TARGET
@@ -2638,6 +2834,10 @@ export function BrowserEpisodes({ entry, watchEpisode }: { entry: Anime_Entry; w
               <div className="space-y-2 border-b border-neutral-800 pb-3">
                 <div className="flex flex-wrap justify-between items-center gap-2"><h3 className="text-xs font-semibold text-neutral-200">Dynamic HTTP addons</h3><a href="/extensions" className="text-xs text-sky-300 underline">Install addon</a></div>
                 {addonConfig.addons.length ? <div className="flex flex-wrap gap-2">{addonConfig.addons.flatMap(addon=>(["sub","dub"] as const).map(channel=>{const server=HTTP_ADDON_PREFIX+addon.id;const chosen=selectedServer===server&&audio===channel&&!requireHindi;return <button type="button" key={server+channel} aria-pressed={chosen} className={"rounded-lg px-3.5 py-1.5 text-xs font-medium "+(chosen?"bg-white text-black":"bg-[#1e1e1e] text-neutral-300 hover:bg-[#2a2a2a]")} onClick={()=>pickServer(server,channel)}>{addon.name} · {channel.toUpperCase()}</button>}))}</div>:<p className="text-xs text-neutral-500">Install a browser-ready HTTP stream addon to resolve episodes on demand.</p>}
+              </div>
+              <div className="space-y-2 border-b border-neutral-800 pb-3">
+                <div className="flex flex-wrap justify-between items-center gap-2"><h3 className="text-xs font-semibold text-neutral-200">Server extensions</h3><a href="/extensions" className="text-xs text-sky-300 underline">Manage extensions</a></div>
+                {enabledExtensions.length ? <div className="flex flex-wrap gap-2">{enabledExtensions.flatMap(ext=>(["sub","dub"] as const).filter(channel=>ext.audio.includes(channel)).map(channel=>{const server=EXTENSION_PREFIX+ext.id;const chosen=selectedServer===server&&audio===channel&&!requireHindi;return <button type="button" key={server+channel} aria-pressed={chosen} className={"rounded-lg px-3.5 py-1.5 text-xs font-medium "+(chosen?"bg-white text-black":"bg-[#1e1e1e] text-neutral-300 hover:bg-[#2a2a2a]")} onClick={()=>pickServer(server,channel)}>{ext.name} · {channel.toUpperCase()}</button>}))}</div>:<p className="text-xs text-neutral-500">Enable a server extension to resolve streams on demand without third-party browser code.</p>}
               </div>
               {/* SUB Channel Row */}
               <div className="flex items-center gap-3">

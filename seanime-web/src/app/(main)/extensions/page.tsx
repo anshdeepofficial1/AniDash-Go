@@ -7,6 +7,7 @@ import { Button } from "@/components/ui/button"
 import { RepositoriesPanel } from "./repositories-panel"
 import { LuPackageCheck, LuShoppingBasket, LuPlay } from "react-icons/lu"
 import { ANDROID_SOURCES, BUILTIN_PLAYBACK_TEST, CLASSICS_SOURCE, CLASSICS_FILM, BROWSER_SOURCES_STORAGE_KEY, installedSources, parseSource, installSource, removeSource, isHlsEpisode, type BrowserSource, HTTP_ADDON_STORAGE_KEY, OPEN_ADDON_ID, OPEN_ADDON_PATH, httpAddonState, installHttpAddon, removeHttpAddon, defaultHttpAddon, parseHttpAddon, normalizeHttpManifest, readAddonJson } from "@/browser/sources"
+import { EXTENSION_STORAGE_KEY, extensionState, refreshExtensionCatalog, resolveExtension, setDefaultExtension, setExtensionEnabled, type ExtensionResult, type ServerExtension } from "@/browser/extensions"
 
 
 function PlaybackPreview({ url, hls, title }: { url: string; hls: boolean; title: string }) {
@@ -88,6 +89,9 @@ export default function Page() {
     const [page,setPage] = React.useState<"installed"|"marketplace">("marketplace")
     const [sources,setSources] = React.useState(installedSources)
     const [addons,setAddons]=React.useState(httpAddonState)
+    const [extensionConfig,setExtensionConfig]=React.useState(extensionState)
+    const [extensionCatalogError,setExtensionCatalogError]=React.useState("")
+    const [extensionTest,setExtensionTest]=React.useState<{ id: string; status: string; result?: ExtensionResult } | null>(null)
     const [message,setMessage] = React.useState("")
     const [consent,setConsent] = React.useState(false)
     const [url,setUrl] = React.useState("")
@@ -96,12 +100,31 @@ export default function Page() {
     const [classicOpen,setClassicOpen] = React.useState(false)
     const classic = CLASSICS_SOURCE.episodes[0]
     React.useEffect(() => {
-        const update = () => {setSources(installedSources());setAddons(httpAddonState())}
+        const update = () => {setSources(installedSources());setAddons(httpAddonState());setExtensionConfig(extensionState())}
         window.addEventListener("anidash-sources", update)
-        const onStorage = (event: StorageEvent) => { if (event.key === BROWSER_SOURCES_STORAGE_KEY || event.key === HTTP_ADDON_STORAGE_KEY || event.key === null) update() }
+        const onStorage = (event: StorageEvent) => { if (event.key === BROWSER_SOURCES_STORAGE_KEY || event.key === HTTP_ADDON_STORAGE_KEY || event.key === EXTENSION_STORAGE_KEY || event.key === null) update() }
         window.addEventListener("storage", onStorage)
         return () => { window.removeEventListener("anidash-sources", update); window.removeEventListener("storage", onStorage) }
     }, [])
+    React.useEffect(() => {
+        const controller = new AbortController()
+        void refreshExtensionCatalog(controller.signal).then(() => {
+            if (!controller.signal.aborted) { setExtensionConfig(extensionState()); setExtensionCatalogError("") }
+        }).catch(error => {
+            if (!controller.signal.aborted) setExtensionCatalogError(error instanceof Error ? error.message : "Extension catalog could not be loaded.")
+        })
+        return () => controller.abort()
+    }, [])
+    async function testExtension(ext: ServerExtension) {
+        setExtensionTest({ id: ext.id, status: "Resolving a live stream through AniDash's server..." })
+        try {
+            const result = await resolveExtension(ext, { anilistId: 151807, malId: 52299, episode: 1, title: "Solo Leveling", alt: "Ore dake Level Up na Ken" }, "sub")
+            if (!result.sources.length) throw Error("No streams were returned for the test episode.")
+            setExtensionTest({ id: ext.id, status: "Resolved " + result.sources.length + " stream(s) and " + result.tracks.length + " subtitle track(s). Press play to verify playback.", result })
+        } catch (error) {
+            setExtensionTest({ id: ext.id, status: error instanceof Error ? error.message : "Extension test failed." })
+        }
+    }
     function saveManifest(raw: string) {
         const source = parseSource(raw)
         installSource(source)
@@ -140,6 +163,42 @@ export default function Page() {
             <p className="text-sm text-[--muted]">Install a browser-ready stream addon once. The player requests each selected AniList, MAL or Kitsu episode on demand. Available content depends on the provider's authorized catalog.</p>
             <div className="flex flex-wrap items-center gap-2"><Button intent="gray-outline" onClick={()=>{setPage(addons.addons.some(a=>a.id===OPEN_ADDON_ID)?"installed":"marketplace");setUrl(window.location.origin+OPEN_ADDON_PATH)}}>{addons.addons.some(a=>a.id===OPEN_ADDON_ID)?"Manage AniDash Open":"Use AniDash Open manifest"}</Button><a className="text-sm underline" href={OPEN_ADDON_PATH} target="_blank" rel="noreferrer">View manifest JSON</a></div>
             <p className="text-xs text-[--muted]">AniDash Open is a reference addon with one public-domain Japanese film. It tests exact-ID lookup, not commercial anime catalog coverage.</p>
+        </section>
+        <section className="space-y-4 border rounded-xl p-5 bg-[--paper]" aria-label="Server extensions">
+            <div>
+                <h2>Server extensions</h2>
+                <p className="text-sm text-[--muted]">First-party native adapters that resolve streams on AniDash's server. They run no remote scripts in your browser: the player only calls AniDash's own API and relays media with the headers each CDN requires.</p>
+            </div>
+            {extensionCatalogError && <p className="text-xs text-[--muted]" role="status">Using the built-in catalog. {extensionCatalogError}</p>}
+            <div className="space-y-3">
+                {extensionConfig.catalog.map(ext => {
+                    const enabled = !!extensionConfig.installed[ext.id]?.enabled
+                    const isDefault = extensionConfig.defaultId === ext.id && enabled
+                    const testing = extensionTest?.id === ext.id
+                    return <article key={ext.id} className="border rounded-xl p-4 space-y-2">
+                        <div className="flex flex-wrap justify-between items-start gap-3">
+                            <div>
+                                <h3>{ext.name}</h3>
+                                <p className="text-sm text-[--muted]">{ext.description}</p>
+                            </div>
+                            <span className="rounded-full border px-3 py-1 text-xs">{enabled ? (isDefault ? "Default source" : "Enabled") : "Disabled"}</span>
+                        </div>
+                        <p className="text-xs text-[--muted]">Server extension · v{ext.version} · Providers: {ext.providers.join(", ") || "None listed"} · Audio: {ext.audio.map(channel => channel.toUpperCase()).join(" / ")}</p>
+                        <div className="flex flex-wrap gap-2 items-center">
+                            <Button intent="gray-outline" onClick={() => { setExtensionEnabled(ext.id, !enabled); setExtensionConfig(extensionState()) }}>{enabled ? "Disable" : "Enable"}</Button>
+                            <Button intent="gray-outline" disabled={!enabled} onClick={() => { setDefaultExtension(isDefault ? null : ext.id); setExtensionConfig(extensionState()) }}>{isDefault ? "Remove default" : "Use as default"}</Button>
+                            <Button intent="gray-outline" disabled={testing && /Resolving/.test(extensionTest?.status || "")} onClick={() => void testExtension(ext)}>Test extension</Button>
+                            <a className="text-sm underline" href={"/entry?id=151807&episode=1&extensionSource=" + encodeURIComponent(ext.id) + "&audio=sub"}>Open test episode</a>
+                        </div>
+                        {testing && <div className="space-y-2">
+                            <p role="status" className="text-sm text-[--muted]">{extensionTest?.status}</p>
+                            {extensionTest?.result?.sources[0] && <PlaybackPreview key={extensionTest.result.sources[0].url} url={extensionTest.result.sources[0].url} hls title={ext.name + " playback preview"}/>}
+                            {extensionTest?.result && <p className="text-xs text-[--muted]">Subtitles are relayed with the required playback headers. Open the episode player to test subtitles, audio selection and episode changes.</p>}
+                        </div>}
+                    </article>
+                })}
+            </div>
+            <p className="text-xs text-[--muted]">When a server extension is the default source, the episode player opens it first. Disable it or remove the default to return to AniDash's built-in servers.</p>
         </section>
         <section className="space-y-4 border rounded-xl p-5 bg-[--paper]" aria-label="AniDash Classics built-in source">
             <div className="flex flex-wrap justify-between items-start gap-3">
