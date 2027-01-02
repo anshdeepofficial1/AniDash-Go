@@ -2818,38 +2818,22 @@ export function BrowserEpisodes({ entry, watchEpisode }: { entry: Anime_Entry; w
           {/* Audio and source controls only; episode artwork belongs to the details section. */}
           <section aria-label="Audio and servers" className="rounded-xl border border-neutral-800 bg-[#0d0d0d] overflow-hidden">
             <div className="p-4 space-y-3.5">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <h2 className="text-sm font-semibold">Audio &amp; servers</h2>
-                <span className="rounded-md bg-white/10 px-2 py-1 text-[11px] text-neutral-300">{displayedAudio}</span>
+              <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h2 className="text-sm font-semibold">Audio &amp; servers</h2>
+                  <span className="rounded-md bg-white/10 px-2 py-1 text-[11px] text-neutral-300">{displayedAudio}</span>
+                </div>
+                <div className="flex flex-wrap items-center gap-2 text-[11px] text-neutral-400">
+                  <span className="rounded-md border border-neutral-700 px-2 py-1">Current source: {activeStream?.server || "Not selected"}</span>
+                  {pairedSource && <span>Android preference: {pairedSource}</span>}
+                  {requireHindi && <span>Hindi preferred</span>}
+                  <button type="button" className="rounded-md border border-neutral-700 px-2 py-1 hover:bg-neutral-800" onClick={()=>{const t=playerLogText();(navigator.clipboard?.writeText(t)||Promise.reject()).then(()=>setPlayerNotice("Playback log copied."),()=>setPlayerNotice("Could not copy the log."))}}>Copy playback log</button>
+                </div>
               </div>
 
-              <div className="flex flex-wrap items-center gap-2 text-xs text-neutral-400"><span className="rounded-md border border-neutral-700 px-2 py-1">Current source: {activeStream?.server || "Not selected"}</span>{pairedSource&&<span>Android preference: {pairedSource}</span>}{requireHindi&&<span>Hindi preferred</span>}<button type="button" className="rounded-md border border-neutral-700 px-2 py-1 hover:bg-neutral-800" onClick={()=>{const t=playerLogText();(navigator.clipboard?.writeText(t)||Promise.reject()).then(()=>setPlayerNotice("Playback log copied."),()=>setPlayerNotice("Could not copy the log."))}}>Copy playback log</button></div>
-              <div className="space-y-2 border-b border-neutral-800 pb-3">
-                <div className="flex flex-wrap justify-between items-center gap-2">
-                  <h3 className="text-xs font-semibold text-neutral-200">Installed browser sources</h3>
-                  <a href="/extensions" className="text-xs text-sky-300 underline">Manage sources</a>
-                </div>
-                {browserEpisodes.length ? <div className="flex flex-wrap gap-2">
-                  {[...new Map(browserEpisodes.map(e => [e.serverId + ":" + e.audio, e])).values()].map(e => {
-                    const selectedSource = selectedServer === e.serverId && audio === e.audio && !requireHindi
-                    return <button key={e.serverId + ":" + e.audio} type="button" aria-pressed={selectedSource} onClick={() => pickServer(e.serverId, e.audio)}
-                      className={"rounded-lg px-3.5 py-1.5 text-xs font-medium " + (selectedSource ? "bg-white text-black" : "bg-[#1e1e1e] text-neutral-300 hover:bg-[#2a2a2a]")}>
-                      {e.sourceName} · {e.audio.toUpperCase()}
-                    </button>
-                  })}
-                </div> : <p className="text-xs text-neutral-500">No installed source matches this episode.</p>}
-              </div>
-              <div className="space-y-2 border-b border-neutral-800 pb-3">
-                <div className="flex flex-wrap justify-between items-center gap-2"><h3 className="text-xs font-semibold text-neutral-200">Dynamic HTTP addons</h3><a href="/extensions" className="text-xs text-sky-300 underline">Install addon</a></div>
-                {addonConfig.addons.length ? <div className="flex flex-wrap gap-2">{addonConfig.addons.flatMap(addon=>(["sub","dub"] as const).map(channel=>{const server=HTTP_ADDON_PREFIX+addon.id;const chosen=selectedServer===server&&audio===channel&&!requireHindi;return <button type="button" key={server+channel} aria-pressed={chosen} className={"rounded-lg px-3.5 py-1.5 text-xs font-medium "+(chosen?"bg-white text-black":"bg-[#1e1e1e] text-neutral-300 hover:bg-[#2a2a2a]")} onClick={()=>pickServer(server,channel)}>{addon.name} · {channel.toUpperCase()}</button>}))}</div>:<p className="text-xs text-neutral-500">Install a browser-ready HTTP stream addon to resolve episodes on demand.</p>}
-              </div>
-              <div className="space-y-2 border-b border-neutral-800 pb-3">
-                <div className="flex flex-wrap justify-between items-center gap-2"><h3 className="text-xs font-semibold text-neutral-200">Server extensions</h3><a href="/extensions" className="text-xs text-sky-300 underline">Manage extensions</a></div>
-                {enabledExtensions.length ? <div className="flex flex-wrap gap-2">{enabledExtensions.flatMap(ext=>(["sub","dub"] as const).filter(channel=>ext.audio.includes(channel)).map(channel=>{const server=EXTENSION_PREFIX+ext.id;const chosen=selectedServer===server&&audio===channel&&!requireHindi;return <button type="button" key={server+channel} aria-pressed={chosen} className={"rounded-lg px-3.5 py-1.5 text-xs font-medium "+(chosen?"bg-white text-black":"bg-[#1e1e1e] text-neutral-300 hover:bg-[#2a2a2a]")} onClick={()=>pickServer(server,channel)}>{ext.name} · {channel.toUpperCase()}</button>}))}</div>:<p className="text-xs text-neutral-500">Enable a server extension to resolve streams on demand without third-party browser code.</p>}
-              </div>
-              {/* SUB Channel Row */}
-              <div className="flex items-center gap-3">
-                <div className="flex items-center gap-1.5 text-xs font-bold text-neutral-300 w-14 shrink-0">
+              {/* SUB Channel Row: server extensions first, then built-in servers. */}
+              <div className="flex items-start gap-3">
+                <div className="flex items-center gap-1.5 text-xs font-bold text-neutral-300 w-14 shrink-0 pt-1.5">
                   <svg
                     className="size-4 shrink-0 text-neutral-400"
                     viewBox="0 0 24 24"
@@ -2864,6 +2848,27 @@ export function BrowserEpisodes({ entry, watchEpisode }: { entry: Anime_Entry; w
                   <span>SUB</span>
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
+                  {enabledExtensions.filter(ext => ext.audio.includes("sub")).map(ext => {
+                    const server = EXTENSION_PREFIX + ext.id
+                    const chosen = selectedServer === server && audio === "sub" && !requireHindi
+                    return (
+                      <button
+                        key={server + ":sub"}
+                        type="button"
+                        title={ext.name + " server extension"}
+                        aria-pressed={chosen}
+                        onClick={() => pickServer(server, "sub")}
+                        className={`rounded-lg border px-3.5 py-1.5 text-xs font-medium transition ${
+                          chosen
+                            ? "border-white bg-white text-black font-semibold shadow-md"
+                            : "border-sky-400/25 bg-sky-500/10 text-sky-100 hover:border-sky-300/50 hover:bg-sky-500/20"
+                        }`}
+                      >
+                        {ext.name}
+                      </button>
+                    )
+                  })}
+                  {enabledExtensions.some(ext => ext.audio.includes("sub")) && <span aria-hidden="true" className="mx-0.5 h-5 w-px bg-neutral-700" />}
                   {JUSTANIME_SERVERS.filter(k => k === "momo" || !deadServers.includes(k)).map(key => {
                     const isSelected = audio === "sub" && selectedServer === key
                     const isHsub = key === "onyx"
@@ -2894,9 +2899,9 @@ export function BrowserEpisodes({ entry, watchEpisode }: { entry: Anime_Entry; w
                 </div>
               </div>
 
-              {/* DUB Channel Row */}
-              <div className="flex items-center gap-3">
-                <div className="flex items-center gap-1.5 text-xs font-bold text-neutral-300 w-14 shrink-0">
+              {/* DUB Channel Row: server extensions first, then built-in servers. */}
+              <div className="flex items-start gap-3">
+                <div className="flex items-center gap-1.5 text-xs font-bold text-neutral-300 w-14 shrink-0 pt-1.5">
                   <svg
                     className="size-4 shrink-0 text-neutral-400"
                     viewBox="0 0 24 24"
@@ -2910,6 +2915,27 @@ export function BrowserEpisodes({ entry, watchEpisode }: { entry: Anime_Entry; w
                   <span>DUB</span>
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
+                  {enabledExtensions.filter(ext => ext.audio.includes("dub")).map(ext => {
+                    const server = EXTENSION_PREFIX + ext.id
+                    const chosen = selectedServer === server && audio === "dub" && !requireHindi
+                    return (
+                      <button
+                        key={server + ":dub"}
+                        type="button"
+                        title={ext.name + " server extension"}
+                        aria-pressed={chosen}
+                        onClick={() => pickServer(server, "dub")}
+                        className={`rounded-lg border px-3.5 py-1.5 text-xs font-medium transition ${
+                          chosen
+                            ? "border-white bg-white text-black font-semibold shadow-md"
+                            : "border-sky-400/25 bg-sky-500/10 text-sky-100 hover:border-sky-300/50 hover:bg-sky-500/20"
+                        }`}
+                      >
+                        {ext.name}
+                      </button>
+                    )
+                  })}
+                  {enabledExtensions.some(ext => ext.audio.includes("dub")) && <span aria-hidden="true" className="mx-0.5 h-5 w-px bg-neutral-700" />}
                   {JUSTANIME_SERVERS.filter(k => k === "momo" || !deadServers.includes(k)).map(key => {
                     const isSelected = audio === "dub" && selectedServer === key
                     const isCalmDubDisabled = key === "calm"
@@ -2940,6 +2966,45 @@ export function BrowserEpisodes({ entry, watchEpisode }: { entry: Anime_Entry; w
                   )}
                 </div>
               </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-neutral-800 pt-3 text-[11px] text-neutral-500">
+                <span>Extension servers resolve on AniDash and play in this player.</span>
+                <a href="/extensions" className="text-sky-300 underline underline-offset-4 hover:text-sky-200">Manage extensions</a>
+              </div>
+
+              <details
+                className="rounded-lg border border-neutral-800 bg-[#111]"
+                defaultOpen={browserEpisodes.length > 0 || addonConfig.addons.length > 0 || isDynamicSelection || selectedServer.startsWith(BROWSER_SOURCE_PREFIX)}
+              >
+                <summary className="flex cursor-pointer list-none items-center justify-between gap-2 px-3 py-2.5 text-xs text-neutral-300 hover:text-white">
+                  <span className="font-medium">More sources <span className="font-normal text-neutral-500">· browser sources &amp; HTTP addons</span></span>
+                  <span className="rounded-md bg-white/5 px-2 py-0.5 text-[11px] text-neutral-400">{new Set(browserEpisodes.map(e => e.serverId + ":" + e.audio)).size + addonConfig.addons.length}</span>
+                </summary>
+                <div className="space-y-3 border-t border-neutral-800 p-3">
+                  <div className="space-y-2">
+                    <div className="flex flex-wrap justify-between items-center gap-2">
+                      <h3 className="text-xs font-semibold text-neutral-200">Installed browser sources</h3>
+                      <a href="/extensions" className="text-xs text-sky-300 underline">Manage sources</a>
+                    </div>
+                    {browserEpisodes.length ? <div className="flex flex-wrap gap-2">
+                      {[...new Map(browserEpisodes.map(e => [e.serverId + ":" + e.audio, e])).values()].map(e => {
+                        const selectedSource = selectedServer === e.serverId && audio === e.audio && !requireHindi
+                        return <button key={e.serverId + ":" + e.audio} type="button" aria-pressed={selectedSource} onClick={() => pickServer(e.serverId, e.audio)}
+                          className={"rounded-lg px-3.5 py-1.5 text-xs font-medium " + (selectedSource ? "bg-white text-black" : "bg-[#1e1e1e] text-neutral-300 hover:bg-[#2a2a2a]")}>
+                          {e.sourceName} · {e.audio.toUpperCase()}
+                        </button>
+                      })}
+                    </div> : <p className="text-xs text-neutral-500">No installed source matches this episode.</p>}
+                  </div>
+                  <div className="space-y-2">
+                    <div className="flex flex-wrap justify-between items-center gap-2">
+                      <h3 className="text-xs font-semibold text-neutral-200">Dynamic HTTP addons</h3>
+                      <a href="/extensions" className="text-xs text-sky-300 underline">Install addon</a>
+                    </div>
+                    {addonConfig.addons.length ? <div className="flex flex-wrap gap-2">{addonConfig.addons.flatMap(addon=>(["sub","dub"] as const).map(channel=>{const server=HTTP_ADDON_PREFIX+addon.id;const chosen=selectedServer===server&&audio===channel&&!requireHindi;return <button type="button" key={server+channel} aria-pressed={chosen} className={"rounded-lg px-3.5 py-1.5 text-xs font-medium "+(chosen?"bg-white text-black":"bg-[#1e1e1e] text-neutral-300 hover:bg-[#2a2a2a]")} onClick={()=>pickServer(server,channel)}>{addon.name} · {channel.toUpperCase()}</button>}))}</div>:<p className="text-xs text-neutral-500">Install a browser-ready HTTP stream addon to resolve episodes on demand.</p>}
+                  </div>
+                </div>
+              </details>
             </div>
           </section>
 
