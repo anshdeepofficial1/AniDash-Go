@@ -6,13 +6,18 @@ import {
   EXTENSION_CRYPTO_CONSTANTS,
   clearExtensionCaches,
   decodeMegaplayEnc,
+  decodeZokoPayload,
   extractPlaylist,
   parseEpisodeList,
   parseFilterCandidates,
   parseServerList,
+  parseZokoPage,
+  resolveMegaplay,
   resolveMiruro,
+  resolveZoko,
   signCdnUrl
 } from "../server/extensions.js";
+import { allowedMediaHost } from "../server/media-hosts.js";
 
 const HEX_A = "a".repeat(32);
 const HEX_B = "b".repeat(32);
@@ -70,14 +75,203 @@ test("MegaPlay encrypted payloads decode and CDN URLs are signed with an expirin
   assert.equal(signCdnUrl(signed), signed, "already signed URLs are not signed twice");
 });
 
-test("extension catalog lists the built-in Miruro server adapter", async () => {
+test("extension catalog lists the direct adapters before Miruro", async () => {
   const res = makeRes();
   await handler(makeReq({ action: "extensions" }), res);
   assert.equal(res.statusCode, 200);
-  const miruro = res.body.extensions.find(extension => extension.id === "miruro");
-  assert.ok(miruro);
+  assert.deepEqual(res.body.extensions.map(extension => extension.id), ["megaplay", "zoko", "miruro"]);
+  const [megaplay, zoko, miruro] = res.body.extensions;
+  assert.equal(megaplay.runtime, "server");
+  assert.deepEqual(megaplay.providers, ["MegaPlay"]);
+  assert.equal(megaplay.defaultSource, true);
+  assert.deepEqual(zoko.providers, ["ZokoAnime"]);
+  assert.equal(zoko.defaultSource, false);
   assert.equal(miruro.runtime, "server");
   assert.deepEqual(miruro.providers, ["AniKoto", "MegaPlay", "VidPlay"]);
+});
+
+function encodeZokoPayload(value) {
+  const key = Buffer.from("otaku-embed-v1", "latin1");
+  const raw = Buffer.from(JSON.stringify(value), "utf8");
+  for (let i = 0; i < raw.length; i++) raw[i] ^= key[i % key.length];
+  return raw.toString("base64url");
+}
+
+function zokoPage(payload) {
+  return `<script>window.__P = "${encodeZokoPayload(payload)}";</script>`;
+}
+
+test("ZokoAnime payloads decode from the XOR-wrapped page variable", () => {
+  const payload = {
+    src: "https://hls.dramahot.top/p/demo/master.m3u8",
+    subtitles: [{ label: "English", src: "https://hls.dramahot.top/v/demo/en.vtt", default: true }],
+    skip: { intro: { start: 10, end: 100 }, outro: { start: 1300, end: 1400 } },
+    default_audio: "English"
+  };
+  const decoded = decodeZokoPayload(encodeZokoPayload(payload));
+  assert.equal(decoded.src, payload.src);
+  const parsed = parseZokoPage(zokoPage(payload));
+  assert.deepEqual(parsed.subtitles, payload.subtitles);
+  assert.equal(parseZokoPage("<html></html>"), null);
+  assert.equal(parseZokoPage(`<script>window.__P = "%%%";</script>`), null);
+  assert.ok(allowedMediaHost("hls.dramahot.top"));
+  assert.ok(allowedMediaHost("hls1.drama1.cfd"));
+  assert.equal(allowedMediaHost("drama1.cfd.example.com"), false);
+});
+
+test("MegaPlay direct adapter resolves DUB by MAL/AniList identity and falls back to SUB", async () => {
+  const oldFetch = globalThis.fetch;
+  const megaFile = `https://fetch1.nexabloom.top/anime/${HEX_A}/${HEX_B}/master.m3u8`;
+  const subtitle = `https://hc6kp.mysubsplay.com/anime/${HEX_A}/${HEX_B}/subtitles/track_0_en.vtt`;
+  const requests = [];
+  globalThis.fetch = async (input, init = {}) => {
+    const url = String(input);
+    requests.push({ url, headers: init.headers || {} });
+    const json = value => new Response(JSON.stringify(value), { status: 200, headers: { "content-type": "application/json" } });
+    const html = value => new Response(value, { status: 200, headers: { "content-type": "text/html" } });
+    if (url === "https://megaplay.buzz/stream/mal/123/1/dub") return html(`<title>File 36382</title>`);
+    if (url === "https://megaplay.buzz/stream/ani/7/1/dub") return html(`<title>File 36382</title>`);
+    if (url === "https://megaplay.buzz/stream/mal/123/1/sub") return html(`<title>File 36396</title>`);
+    if (url === "https://megaplay.buzz/stream/ani/7/1/sub") return html(`<title>File 36396</title>`);
+    if (url.startsWith("https://megaplay.buzz/stream/getSources?id=36382")) {
+      return json({
+        enc: encodeEnc({ file: megaFile }),
+        tracks: [{ file: subtitle, label: "English", kind: "captions" }],
+        outro: { start: 1300, end: 1400 }
+      });
+    }
+    if (url.startsWith("https://megaplay.buzz/stream/getSources?id=36396")) {
+      return json({ enc: encodeEnc({ file: megaFile }), tracks: [] });
+    }
+    throw new TypeError("Unexpected fetch: " + url);
+  };
+  try {
+    const dub = await resolveMegaplay({ anilistId: 7, malId: 123, episode: 1, category: "dub", signal: AbortSignal.timeout(5000) });
+    assert.equal(dub.extension, "megaplay");
+    assert.equal(dub.category, "dub");
+    assert.equal(dub.audioFallback, false);
+    assert.equal(dub.sources[0].server, "MegaPlay");
+    assert.equal(dub.sources[0].audioLanguage, "en");
+    assert.equal(dub.sources[0].type, "hls");
+    assert.equal(dub.sources[0].isM3U8, true);
+    assert.equal(dub.sources[0].headers.Referer, "https://megaplay.buzz/");
+    assert.ok(dub.sources[0].url.includes("token="), "MegaPlay master must be CDN-signed");
+    assert.equal(dub.tracks.length, 1);
+    assert.equal(dub.tracks[0].file, subtitle);
+    const sourceCall = requests.find(item => item.url.startsWith("https://megaplay.buzz/stream/getSources?id=36382"));
+    assert.equal(sourceCall.headers.Referer, "https://megaplay.buzz/stream/mal/123/1/dub");
+
+    // DUB page missing -> fall back to SUB and report the audio fallback.
+    globalThis.fetch = async input => {
+      const url = String(input);
+      if (url.includes("/dub")) return new Response("<title>Error</title>", { status: 200 });
+      if (url.includes("/sub")) return new Response("<title>File 36396</title>", { status: 200 });
+      if (url.startsWith("https://megaplay.buzz/stream/getSources?id=36396")) {
+        return new Response(JSON.stringify({ enc: encodeEnc({ file: megaFile }), tracks: [] }), { status: 200 });
+      }
+      throw new TypeError("Unexpected fetch: " + url);
+    };
+    const sub = await resolveMegaplay({ anilistId: 7, episode: 1, category: "dub", signal: AbortSignal.timeout(5000) });
+    assert.equal(sub.category, "sub");
+    assert.equal(sub.requestedCategory, "dub");
+    assert.equal(sub.audioFallback, true);
+    assert.equal(sub.sources[0].audioLanguage, "ja");
+    assert.ok(requests.some(item => item.url === "https://megaplay.buzz/stream/getSources?id=36382"));
+  } finally {
+    globalThis.fetch = oldFetch;
+    clearExtensionCaches();
+  }
+});
+
+test("ZokoAnime direct adapter resolves the XOR payload and API exposes captions with the Zoko referer", async () => {
+  const oldFetch = globalThis.fetch;
+  const master = "https://hls.dramahot.top/p/demo/master.m3u8";
+  const subtitle = "https://hls.dramahot.top/v/demo/en.vtt";
+  const payload = {
+    src: master,
+    subtitles: [
+      { label: "English", src: subtitle, default: true },
+      { label: "Thumbs", src: "" }
+    ],
+    skip: { intro: { start: 10, end: 100 }, outro: { start: 1300, end: 1400 } },
+    default_audio: "English"
+  };
+  const requests = [];
+  globalThis.fetch = async (input, init = {}) => {
+    const url = String(input);
+    requests.push({ url, headers: init.headers || {} });
+    if (url === "https://zokoanime.video/stream/mal/123/1/dub") return new Response(zokoPage(payload), { status: 200 });
+    if (url === "https://zokoanime.video/stream/ani/7/1/dub") return new Response(zokoPage(payload), { status: 200 });
+    throw new TypeError("Unexpected fetch: " + url);
+  };
+  try {
+    const result = await resolveZoko({ anilistId: 7, malId: 123, episode: 1, category: "dub", signal: AbortSignal.timeout(5000) });
+    assert.equal(result.extension, "zoko");
+    assert.equal(result.category, "dub");
+    assert.equal(result.audioFallback, false);
+    assert.equal(result.sources[0].server, "ZokoAnime");
+    assert.equal(result.sources[0].audioLanguage, "en");
+    assert.equal(result.sources[0].url, master);
+    assert.equal(result.sources[0].headers.Referer, "https://zokoanime.video/");
+    assert.equal(result.tracks.length, 1);
+    assert.equal(result.tracks[0].file, subtitle);
+    assert.deepEqual(result.intro, { start: 10, end: 100 });
+    assert.deepEqual(result.outro, { start: 1300, end: 1400 });
+    const pageCall = requests.find(item => item.url.startsWith("https://zokoanime.video/stream/"));
+    assert.equal(pageCall.headers.Referer, "https://zokoanime.video/");
+
+    const res = makeRes();
+    await handler(makeReq({ action: "extension", ext: "zoko", id: "7", malId: "123", episode: "1", category: "dub" }), res);
+    assert.equal(res.statusCode, 200);
+    assert.equal(res.body.extension, "zoko");
+    assert.equal(res.body.sources.length, 1);
+    assert.equal(res.body.sources[0].type, "hls");
+    assert.equal(res.body.sources[0].isM3U8, true);
+    assert.equal(res.body.sources[0].audioLanguage, "en");
+    assert.equal(res.body.sources[0].isDub, true);
+    assert.equal(res.body.tracks.length, 1);
+    assert.equal(res.body.tracks[0].kind, "captions");
+    assert.equal(res.body.tracks[0].label, "English");
+    const sourceUrl = new URL(res.body.sources[0].url);
+    assert.equal(sourceUrl.pathname, "/api/media");
+    assert.equal(JSON.parse(sourceUrl.searchParams.get("headers")).referer, "https://zokoanime.video/");
+    const trackUrl = new URL(res.body.tracks[0].url);
+    assert.equal(trackUrl.searchParams.get("url"), subtitle);
+    assert.equal(JSON.parse(trackUrl.searchParams.get("headers")).referer, "https://zokoanime.video/");
+  } finally {
+    globalThis.fetch = oldFetch;
+    clearExtensionCaches();
+  }
+});
+
+test("MegaPlay extension API marks HLS sources explicitly for the browser player", async () => {
+  const oldFetch = globalThis.fetch;
+  const megaFile = `https://fetch1.nexabloom.top/anime/${HEX_A}/${HEX_B}/master.m3u8`;
+  globalThis.fetch = async input => {
+    const url = String(input);
+    if (url === "https://megaplay.buzz/stream/mal/123/1/dub" || url === "https://megaplay.buzz/stream/ani/7/1/dub") {
+      return new Response("<title>File 9001</title>", { status: 200 });
+    }
+    if (url === "https://megaplay.buzz/stream/getSources?id=9001") {
+      return new Response(JSON.stringify({ enc: encodeEnc({ file: megaFile }), tracks: [] }), { status: 200 });
+    }
+    throw new TypeError("Unexpected fetch: " + url);
+  };
+  try {
+    const res = makeRes();
+    await handler(makeReq({ action: "extension", ext: "megaplay", id: "7", malId: "123", episode: "1", category: "dub" }), res);
+    assert.equal(res.statusCode, 200);
+    assert.equal(res.body.serverId, "ext:megaplay");
+    assert.equal(res.body.sources[0].type, "hls");
+    assert.equal(res.body.sources[0].isM3U8, true);
+    assert.equal(res.body.sources[0].isDub, true);
+    assert.equal(res.body.sources[0].audioLanguage, "en");
+    const sourceUrl = new URL(res.body.sources[0].url);
+    assert.equal(sourceUrl.searchParams.get("hls"), "1");
+  } finally {
+    globalThis.fetch = oldFetch;
+    clearExtensionCaches();
+  }
 });
 
 test("Miruro extension resolves MegaPlay and VidPlay through the mocked AniKoto chain", async () => {

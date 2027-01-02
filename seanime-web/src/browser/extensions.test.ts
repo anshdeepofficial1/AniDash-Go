@@ -9,9 +9,9 @@ const catalog = { version: 1, extensions: BUILTIN_EXTENSIONS }
 describe("server extensions", () => {
     it("accepts native server adapters and rejects browser code manifests", () => {
         const ext = normalizeExtension(BUILTIN_EXTENSIONS[0])
-        expect(ext.id).toBe("miruro")
+        expect(ext.id).toBe("megaplay")
         expect(ext.runtime).toBe("server")
-        expect(parseExtensionCatalog(catalog).map(item => item.id)).toEqual(["miruro"])
+        expect(parseExtensionCatalog(catalog).map(item => item.id)).toEqual(["megaplay", "zoko", "miruro"])
         for (const bad of [
             { ...BUILTIN_EXTENSIONS[0], runtime: "browser" },
             { ...BUILTIN_EXTENSIONS[0], id: "Bad Id!" },
@@ -21,11 +21,13 @@ describe("server extensions", () => {
         expect(() => parseExtensionCatalog({ version: 1 })).toThrow("Invalid extension catalog")
     })
 
-    it("installs Miruro by default without stored state", () => {
+    it("installs the direct server adapters by default without stored state", () => {
         const state = extensionState()
         expect(state.catalog.some(ext => ext.id === "miruro")).toBe(true)
         expect(state.installed.miruro?.enabled).toBe(true)
-        expect(defaultExtension(state)?.id).toBe("miruro")
+        expect(state.installed.megaplay?.enabled).toBe(true)
+        expect(state.installed.zoko?.enabled).toBe(true)
+        expect(defaultExtension(state)?.id).toBe("megaplay")
     })
 
     it("builds same-origin extension requests and validates stream responses", () => {
@@ -43,6 +45,7 @@ describe("server extensions", () => {
             audioFallback: true,
             sources: [
                 { url: "/api/media?url=x&hls=1", server: "Miruro · MegaPlay", isDub: false, audioLanguage: "ja" },
+                { url: "/api/media?url=video.mp4&hls=0", server: "AnimeGG", type: "mp4", isM3U8: false, isDub: false },
                 { url: "http://insecure.example/a.m3u8", server: "Bad" },
                 { url: "javascript:alert(1)" }
             ],
@@ -50,10 +53,13 @@ describe("server extensions", () => {
             intro: { start: 0, end: 0 },
             outro: { start: 1300, end: 1400 }
         })
-        expect(result.sources).toHaveLength(1)
+        expect(result.sources).toHaveLength(2)
         expect(result.sources[0].serverId).toBe(EXTENSION_PREFIX + "miruro")
         expect(result.sources[0].isM3U8).toBe(true)
+        expect(result.sources[0].type).toBe("hls")
         expect(result.sources[0].audioLanguage).toBe("ja")
+        expect(result.sources[1].type).toBe("mp4")
+        expect(result.sources[1].isM3U8).toBe(false)
         expect(result.category).toBe("sub")
         expect(result.requestedCategory).toBe("dub")
         expect(result.audioFallback).toBe(true)

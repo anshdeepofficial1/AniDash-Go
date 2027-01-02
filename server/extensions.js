@@ -3,14 +3,23 @@
 // Extensions in this registry are first-party, native server adapters. They run
 // as ordinary reviewed AniDash code (no third-party scripts, no remote code
 // execution) and resolve streams on demand through the existing serverless API.
-// The first adapter ports the proven Miruro chain:
-//   AniList/MAL identity -> AniKoto search -> episode server list -> MegaPlay
-//   (and VidPlay) -> getSources (AES-encrypted `enc` blob) -> signed HLS master.
+//   MegaPlay  - AniList/MAL identity -> /stream/{mal|ani}/... -> data-id ->
+//               getSources (AES-encrypted `enc` blob) -> signed HLS master.
+//   ZokoAnime - AniList/MAL identity -> /stream/mal/... -> window.__P
+//               (base64url XOR payload) -> HLS master, subtitles and skip ranges.
+//   Miruro    - AniList/MAL identity -> AniKoto search -> episode server list ->
+//               MegaPlay (and VidPlay) -> getSources -> signed HLS master.
 import { createDecipheriv, createHmac } from "node:crypto";
 
 const DEFAULT_ANIKOTO_BASE = "https://anikototv.bz";
 const ANILIST_GRAPHQL = "https://graphql.anilist.co";
 const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36";
+
+const MEGAPLAY_BASE = "https://megaplay.buzz";
+const MEGAPLAY_REFERER = "https://megaplay.buzz/";
+const ZOKO_BASE = "https://zokoanime.video";
+const ZOKO_REFERER = "https://zokoanime.video/";
+const ZOKO_PAYLOAD_KEY = "otaku-embed-v1";
 
 const MEGAPLAY_ENC_KEY = "i?LMTAx0Q6,:}50U";
 const MEGAPLAY_ENC_IV = "W0;27ToaUpl_P%'c";
@@ -24,6 +33,28 @@ const metaCache = new Map();
 
 export const SERVER_EXTENSIONS = Object.freeze([
   Object.freeze({
+    id: "megaplay",
+    name: "MegaPlay",
+    version: "1.0.0",
+    runtime: "server",
+    description: "Direct MegaPlay lookup by AniList or MAL ID. Resolves the episode's CDN-signed HLS master straight from the source.",
+    providers: Object.freeze(["MegaPlay"]),
+    audio: Object.freeze(["sub", "dub"]),
+    defaultEnabled: true,
+    defaultSource: true
+  }),
+  Object.freeze({
+    id: "zoko",
+    name: "ZokoAnime",
+    version: "1.0.0",
+    runtime: "server",
+    description: "Direct ZokoAnime lookup with multi-quality HLS, soft subtitles and intro/outro markers.",
+    providers: Object.freeze(["ZokoAnime"]),
+    audio: Object.freeze(["sub", "dub"]),
+    defaultEnabled: true,
+    defaultSource: false
+  }),
+  Object.freeze({
     id: "miruro",
     name: "Miruro",
     version: "1.0.0",
@@ -32,7 +63,7 @@ export const SERVER_EXTENSIONS = Object.freeze([
     providers: Object.freeze(["AniKoto", "MegaPlay", "VidPlay"]),
     audio: Object.freeze(["sub", "dub"]),
     defaultEnabled: true,
-    defaultSource: true
+    defaultSource: false
   })
 ]);
 
@@ -650,10 +681,240 @@ export async function resolveMiruro({ anilistId, malId, titles, episode, categor
   };
 }
 
+// ---------------------------------------------------------------------------
+// Direct adapters (MegaPlay and ZokoAnime). No search index, no intermediate
+// hop: the public identifier resolves an embed page that already carries the
+// signed HLS master, subtitle tracks and skip markers.
+// ---------------------------------------------------------------------------
+
+function extensionRefererHeaders(referer) {
+  let origin = String(referer || "").replace(/\/+$/, "");
+  try { origin = new URL(referer).origin; } catch { /* keep */ }
+  return { Referer: referer, Origin: origin, "User-Agent": UA, Accept: "*/*" };
+}
+
+async function directIdentity({ anilistId, malId }, signal) {
+  let resolvedMal = /^\d{1,12}$/.test(String(malId || "")) ? String(malId) : "";
+  const resolvedAnilist = /^\d{1,12}$/.test(String(anilistId || "")) ? String(anilistId) : "";
+  // ZokoAnime is keyed by MAL ID; MegaPlay also accepts AniList IDs. Only ask
+  // AniList when the caller did not already pass a MAL ID.
+  if (!resolvedMal && resolvedAnilist) {
+    try {
+      const meta = await anilistMeta(Number(resolvedAnilist), signal);
+      if (meta.malId) resolvedMal = meta.malId;
+    } catch (error) {
+      if (signal?.aborted) throw error;
+    }
+  }
+  return { anilistId: resolvedAnilist, malId: resolvedMal };
+}
+
+export function parseMegaplayFileId(html) {
+  const body = String(html || "");
+  if (/<title>\s*Error\b/i.test(body)) return "";
+  const titled = body.match(/<title>\s*File\s+(\d{1,12})/i);
+  if (titled) return titled[1];
+  const attrMatch = body.match(/\bdata-id\s*=\s*["'](\d{1,12})["']/i);
+  return attrMatch && attrMatch[1] !== "0" ? attrMatch[1] : "";
+}
+
+async function resolveMegaplayPage(pageUrl, signal) {
+  const page = await fetchText(pageUrl, {
+    headers: { Referer: MEGAPLAY_REFERER, Accept: "text/html,application/xhtml+xml,*/*" },
+    timeout: 6000,
+    signal
+  });
+  const fileId = parseMegaplayFileId(page);
+  if (!fileId) return null;
+  const payloadText = await fetchText(MEGAPLAY_BASE + "/stream/getSources?id=" + encodeURIComponent(fileId), {
+    headers: { Referer: pageUrl, "X-Requested-With": "XMLHttpRequest", Accept: "application/json, text/plain, */*" },
+    timeout: 6000,
+    signal
+  });
+  let payload;
+  try { payload = JSON.parse(payloadText); } catch { return null; }
+  const url = extractPlaylist(payload);
+  if (!url) return null;
+  return {
+    url,
+    tracks: extractTracks(payload),
+    intro: skipInterval(payload.intro),
+    outro: skipInterval(payload.outro)
+  };
+}
+
+export function decodeZokoPayload(blob) {
+  const key = Buffer.from(ZOKO_PAYLOAD_KEY, "latin1");
+  const raw = Buffer.from(String(blob || "").trim().replace(/-/g, "+").replace(/_/g, "/"), "base64");
+  if (!raw.length) throw new Error("Empty ZokoAnime payload");
+  const out = Buffer.alloc(raw.length);
+  for (let i = 0; i < raw.length; i++) out[i] = raw[i] ^ key[i % key.length];
+  return JSON.parse(out.toString("utf8"));
+}
+
+export function parseZokoPage(html) {
+  const match = String(html || "").match(/window\.__P\s*=\s*["']([^"']+)["']/);
+  if (!match) return null;
+  try { return decodeZokoPayload(match[1]); } catch { return null; }
+}
+
+async function resolveZokoPage(pageUrl, signal) {
+  const page = await fetchText(pageUrl, {
+    headers: { Referer: ZOKO_REFERER, Accept: "text/html,application/xhtml+xml,*/*" },
+    timeout: 6500,
+    signal
+  });
+  const data = parseZokoPage(page);
+  if (!data || typeof data.src !== "string" || !/^https:\/\//i.test(data.src)) return null;
+  const tracks = [];
+  const seen = new Set();
+  for (const row of Array.isArray(data.subtitles) ? data.subtitles : []) {
+    let file = typeof row?.src === "string" ? row.src : typeof row?.file === "string" ? row.file : "";
+    if (file.startsWith("/")) file = ZOKO_BASE + file;
+    if (!/^https:\/\//i.test(file) || seen.has(file)) continue;
+    seen.add(file);
+    tracks.push({
+      file,
+      label: String(row.label || row.lang || "Subtitle"),
+      kind: "subtitles",
+      default: !!(row.default || row.isDefault)
+    });
+  }
+  const skip = data.skip && typeof data.skip === "object" ? data.skip : {};
+  return {
+    url: data.src,
+    tracks,
+    intro: skipInterval(skip.intro),
+    outro: skipInterval(skip.outro)
+  };
+}
+
+async function firstDirectPage(urls, fetchPage, label) {
+  if (!urls.length) return null;
+  // Both identity routes are independent; whichever answers first with a
+  // playable page wins instead of waiting for a slow miss.
+  return new Promise((resolve, reject) => {
+    let left = urls.length;
+    let failed = 0;
+    let timedOut = 0;
+    let settled = false;
+    const settle = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      fn(value);
+    };
+    for (const url of urls) {
+      Promise.resolve().then(() => fetchPage(url)).then(value => {
+        if (value) return settle(resolve, value);
+        if (--left === 0) settle(resolve, null);
+      }, error => {
+        failed++;
+        if (/^(?:TimeoutError|AbortError)$/.test(String(error?.name || ""))) timedOut++;
+        if (--left === 0) {
+          if (failed === urls.length && timedOut === urls.length) settle(reject, timeoutError(label + " lookup timed out"));
+          else settle(resolve, null);
+        }
+      });
+    }
+  });
+}
+
+async function resolveDirectExtension({ extensionId, serverName, pageUrls, fetchPage, referer, episode, category, signal }) {
+  const requestedCategory = category === "dub" ? "dub" : "sub";
+  let actualCategory = requestedCategory;
+  let resolved = null;
+  try {
+    resolved = await firstDirectPage(pageUrls(requestedCategory), fetchPage, serverName);
+  } catch (error) {
+    if (signal?.aborted || error?.name === "TimeoutError") throw error;
+  }
+  if (!resolved) {
+    // Most shows only have one audio language on a given episode. Fall back to
+    // the other one instead of leaving the viewer with an empty player.
+    actualCategory = requestedCategory === "dub" ? "sub" : "dub";
+    try {
+      resolved = await firstDirectPage(pageUrls(actualCategory), fetchPage, serverName);
+    } catch (error) {
+      if (signal?.aborted || error?.name === "TimeoutError") throw error;
+    }
+  }
+  if (!resolved) {
+    throw new Error(serverName + " has no playable stream for episode " + episode + " (" + requestedCategory.toUpperCase() + ")");
+  }
+  return {
+    extension: extensionId,
+    category: actualCategory,
+    requestedCategory,
+    audioFallback: actualCategory !== requestedCategory,
+    sources: [{
+      url: resolved.url,
+      originalUrl: resolved.url,
+      quality: "Auto",
+      type: "hls",
+      isM3U8: true,
+      server: serverName,
+      serverId: "ext:" + extensionId,
+      audioLanguage: actualCategory === "dub" ? "en" : "ja",
+      headers: extensionRefererHeaders(referer),
+      referer
+    }],
+    tracks: resolved.tracks || [],
+    intro: resolved.intro || null,
+    outro: resolved.outro || null,
+    referer
+  };
+}
+
+export async function resolveMegaplay({ anilistId, malId, episode, category = "sub", signal } = {}) {
+  const ep = String(Number(episode));
+  if (!/^\d{1,5}(?:\.\d{1,3})?$/.test(ep) || Number(ep) <= 0) throw new Error("MegaPlay requires a valid episode number");
+  const identity = await directIdentity({ anilistId, malId }, signal);
+  if (!identity.malId && !identity.anilistId) throw new Error("MegaPlay needs an AniList or MAL ID");
+  return resolveDirectExtension({
+    extensionId: "megaplay",
+    serverName: "MegaPlay",
+    referer: MEGAPLAY_REFERER,
+    episode: ep,
+    category,
+    signal,
+    pageUrls: cat => {
+      const list = [];
+      if (identity.malId) list.push(MEGAPLAY_BASE + "/stream/mal/" + identity.malId + "/" + ep + "/" + cat);
+      if (identity.anilistId) list.push(MEGAPLAY_BASE + "/stream/ani/" + identity.anilistId + "/" + ep + "/" + cat);
+      return list;
+    },
+    fetchPage: url => resolveMegaplayPage(url, signal)
+  });
+}
+
+export async function resolveZoko({ anilistId, malId, episode, category = "sub", signal } = {}) {
+  const ep = String(Number(episode));
+  if (!/^\d{1,5}(?:\.\d{1,3})?$/.test(ep) || Number(ep) <= 0) throw new Error("ZokoAnime requires a valid episode number");
+  const identity = await directIdentity({ anilistId, malId }, signal);
+  if (!identity.malId && !identity.anilistId) throw new Error("ZokoAnime needs an AniList or MAL ID");
+  return resolveDirectExtension({
+    extensionId: "zoko",
+    serverName: "ZokoAnime",
+    referer: ZOKO_REFERER,
+    episode: ep,
+    category,
+    signal,
+    pageUrls: cat => {
+      const list = [];
+      if (identity.malId) list.push(ZOKO_BASE + "/stream/mal/" + identity.malId + "/" + ep + "/" + cat);
+      if (identity.anilistId) list.push(ZOKO_BASE + "/stream/ani/" + identity.anilistId + "/" + ep + "/" + cat);
+      return list;
+    },
+    fetchPage: url => resolveZokoPage(url, signal)
+  });
+}
+
 export async function resolveExtensionStreams(id, params = {}) {
   const extension = extensionById(id);
   if (!extension) throw new Error("Unknown extension: " + String(id || ""));
   if (extension.id === "miruro") return resolveMiruro(params);
+  if (extension.id === "megaplay") return resolveMegaplay(params);
+  if (extension.id === "zoko") return resolveZoko(params);
   throw new Error("Extension " + extension.id + " has no server resolver");
 }
 

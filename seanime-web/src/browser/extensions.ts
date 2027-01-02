@@ -30,8 +30,8 @@ export type ExtensionStream = {
     quality?: string
     server: string
     serverId: string
-    type: "hls"
-    isM3U8: true
+    type: "hls" | "mp4"
+    isM3U8: boolean
     isDub: boolean
     audioLanguage?: string
 }
@@ -50,17 +50,41 @@ export type ExtensionMedia = { anilistId: number; malId?: number | string | null
 
 // Mirrors the server catalog so the extension works out of the box, even before
 // the catalog request finishes or when the site is opened from a cached shell.
-export const BUILTIN_EXTENSIONS: ServerExtension[] = [{
-    id: "miruro",
-    name: "Miruro",
-    version: "1.0.0",
-    runtime: "server",
-    description: "Resolves AniKoto streams through MegaPlay and VidPlay on AniDash's server.",
-    providers: ["AniKoto", "MegaPlay", "VidPlay"],
-    audio: ["sub", "dub"],
-    defaultEnabled: true,
-    defaultSource: true
-}]
+export const BUILTIN_EXTENSIONS: ServerExtension[] = [
+    {
+        id: "megaplay",
+        name: "MegaPlay",
+        version: "1.0.0",
+        runtime: "server",
+        description: "Direct MegaPlay lookup by AniList or MAL ID. Resolves the episode's CDN-signed HLS master straight from the source.",
+        providers: ["MegaPlay"],
+        audio: ["sub", "dub"],
+        defaultEnabled: true,
+        defaultSource: true
+    },
+    {
+        id: "zoko",
+        name: "ZokoAnime",
+        version: "1.0.0",
+        runtime: "server",
+        description: "Direct ZokoAnime lookup with multi-quality HLS, soft subtitles and intro/outro markers.",
+        providers: ["ZokoAnime"],
+        audio: ["sub", "dub"],
+        defaultEnabled: true,
+        defaultSource: false
+    },
+    {
+        id: "miruro",
+        name: "Miruro",
+        version: "1.0.0",
+        runtime: "server",
+        description: "Resolves AniKoto streams through MegaPlay and VidPlay on AniDash's server.",
+        providers: ["AniKoto", "MegaPlay", "VidPlay"],
+        audio: ["sub", "dub"],
+        defaultEnabled: true,
+        defaultSource: false
+    }
+]
 
 const EXT_ID = /^[a-z0-9][a-z0-9_-]{0,39}$/
 
@@ -310,14 +334,15 @@ export function parseExtensionResult(extensionId: string, raw: unknown): Extensi
         const audioLanguage = typeof item?.audioLanguage === "string" && /^[a-z]{2,3}(?:[-_][a-z0-9]+)?$/i.test(item.audioLanguage)
             ? item.audioLanguage.toLowerCase()
             : undefined
+        const isHls = item?.type !== "mp4" && item?.isM3U8 !== false
         sources.push({
             url,
             originalUrl: typeof item?.originalUrl === "string" && /^https:\/\//i.test(item.originalUrl) ? item.originalUrl : undefined,
             quality: typeof item?.quality === "string" && item.quality.trim() ? item.quality.trim().slice(0, 40) : "Auto",
             server: typeof item?.server === "string" && item.server.trim() ? item.server.trim().slice(0, 80) : "Extension",
             serverId: EXTENSION_PREFIX + id,
-            type: "hls",
-            isM3U8: true,
+            type: isHls ? "hls" : "mp4",
+            isM3U8: isHls,
             isDub: item?.isDub === true,
             ...(audioLanguage ? { audioLanguage } : {})
         })

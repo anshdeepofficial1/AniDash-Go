@@ -24,7 +24,7 @@ export const ALLOWED_HOSTS = [
   // Server-extension CDNs (Miruro: AniKoto -> MegaPlay / VidPlay).
   "vidtube.site", "crystaldrift.world", "mistyhorizon.world", "emeralddrift.world",
   "nekotube.cc", "imgnex.top", "theforgottenchapter.org", "veloxcdn.team",
-  "hianimetv.ch", "mysubsplay.com"
+  "hianimetv.ch", "mysubsplay.com", "dramahot.top", "drama1.cfd"
 ];
 const STREAM_PROXY_HOST = "neko.justanime.to";
 const MAX_TOKEN_LENGTH = 6000;
@@ -46,7 +46,7 @@ export function allowedHost(hostname) {
 // trusted by chain: providers serve segments from rotating CDN hosts that cannot be listed in advance.
 // They still must be public HTTPS hosts (no IPs, ports, userinfo, local names, or this Worker itself).
 // Bump when the Worker changes, so /health shows which code is actually deployed.
-export const WORKER_VERSION = "2026-12-31-chain-segments-extension-cdn-hosts";
+export const WORKER_VERSION = "2027-01-02-chain-segments-zoko-extension-hosts";
 
 export function publicHost(hostname) {
   const host = String(hostname || "").toLowerCase();
@@ -177,9 +177,12 @@ function upstreamHeaders(target, request, hls, custom = {}) {
   const isVidtubeCdn = host === "vidtube.site" || host.endsWith(".vidtube.site") ||
     host.endsWith(".crystaldrift.world") || host.endsWith(".mistyhorizon.world") ||
     host.endsWith(".emeralddrift.world");
+  const isZokoCdn = host === "dramahot.top" || host.endsWith(".dramahot.top") ||
+    host === "drama1.cfd" || host.endsWith(".drama1.cfd");
   const referer = custom.referer ||
     (isJustAnime ? "https://justanime.to/" : isAnimex ? "https://animex.one/" : isKwik ? "https://kwik.cx/" :
-      isMegaplayCdn ? "https://megaplay.buzz/" : isVidtubeCdn ? "https://vidtube.site/" : "https://" + host + "/");
+      isMegaplayCdn ? "https://megaplay.buzz/" : isVidtubeCdn ? "https://vidtube.site/" :
+        isZokoCdn ? "https://zokoanime.video/" : "https://" + host + "/");
   let origin = custom.origin;
   if (!origin) { try { origin = new URL(referer).origin; } catch (_) { origin = "https://" + host; } }
   const isNexabloom = host === "nexabloom.top" || host.endsWith(".nexabloom.top");

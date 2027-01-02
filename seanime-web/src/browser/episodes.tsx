@@ -186,7 +186,15 @@ function NextIcon() {
 
 const PAGE_SIZE = 24
 const storageKey = "anidash.watch.web.v1"
-const JUSTANIME_SERVERS = ["momo", "onyx", "gigi", "nami", "calm", "revo"] as const
+const JUSTANIME_SERVERS = ["momo", "zokoanime", "onyx", "gigi", "nami", "calm", "revo"] as const
+const SERVER_LABELS: Record<string, string> = {
+  momo: "Momo", megaplay: "MegaPlay", zokoanime: "Zoko", zoko: "ZokoAnime",
+  onyx: "Onyx", gigi: "Gigi", nami: "Nami", calm: "Calm", revo: "Revo",
+  animegg: "AnimeGG", anineko: "Neko"
+}
+function serverLabel(key: string): string {
+  return SERVER_LABELS[key] || key
+}
 // Short-lived client cache for stream lookups: retries and the next-episode prefetch are instant.
 const streamCache = new Map<string, { at: number, data: any }>()
 const streamErrors = new Map<string, string>()
@@ -203,7 +211,7 @@ function rememberGoodServer(audio: string, server?: string) {
 // Measured on live providers: Calm, Onyx and Revo are served by JustAnime's own fast host and almost always start.
 // Momo goes through an external proxy that is frequently unreachable from datacenter networks, and it is listed first by
 // the provider, so trying it first cost 9-12 s on nearly every episode. Embeds/unknown servers go last.
-const SERVER_RANK: Record<string, number> = { calm: 0, onyx: 1, revo: 2, momo: 6, gigi: 8 }
+const SERVER_RANK: Record<string, number> = { calm: 0, onyx: 1, revo: 2, momo: 5, zoko: 6, gigi: 8 }
 function serverRank(server?: string): number {
   const r = SERVER_RANK[(server || "").toLowerCase()]
   return r === undefined ? 4 : r
@@ -241,7 +249,7 @@ function cachedJson(url: string, ttl = 4 * 60 * 1000): Promise<any | null> {
   return request
 }
 function streamUrlsFor(id: number, mal: number | string, episode: number, audio: string, server: string, titles: string[] = [], meta: { year?: number, eps?: number, fmt?: string } = {}) {
-  const base = `id=${id}&episode=${episode}&category=${audio}`
+  const base = `id=${id}&episode=${episode}&category=${audio}` + (mal ? `&malId=${encodeURIComponent(String(mal))}` : "")
   return [
     `/api/justanime?action=streams&${base}&server=${server}`,
     ...(server === "auto" ? [] : [`/api/justanime?action=streams&${base}&server=auto`]),
@@ -928,8 +936,8 @@ export function BrowserEpisodes({ entry, watchEpisode }: { entry: Anime_Entry; w
               quality: s.quality,
               server: s.server,
               serverId: s.serverId,
-              type: "hls",
-              isM3U8: true,
+              type: s.type,
+              isM3U8: s.isM3U8,
               isDub: s.isDub,
               ...(s.audioLanguage ? { audioLanguage: s.audioLanguage } : {})
             }))
@@ -1038,7 +1046,7 @@ export function BrowserEpisodes({ entry, watchEpisode }: { entry: Anime_Entry; w
           if(!result.sources.length){setNextFailed(true);return}
           for(const source of result.sources.slice(0,2)){
             if(controller.signal.aborted)return
-            if(await prepareEpisode({url:source.url,type:"hls",isM3U8:true},controller.signal)){
+            if(await prepareEpisode({url:source.url,type:source.type,isM3U8:source.isM3U8},controller.signal)){
               if(controller.signal.aborted)return
               warmNext.current={episode:nextEpisode,audio,server:selectedServer,at:Date.now(),data:result}
               setNextReady(true);return
@@ -2815,7 +2823,7 @@ export function BrowserEpisodes({ entry, watchEpisode }: { entry: Anime_Entry; w
                 <span className="rounded-md bg-white/10 px-2 py-1 text-[11px] text-neutral-300">{displayedAudio}</span>
               </div>
 
-              <div className="flex flex-wrap items-center gap-2 text-xs text-neutral-400"><span className="rounded-md border border-neutral-700 px-2 py-1">Current source: {activeStream?.server||"Not selected"}</span>{pairedSource&&<span>Android preference: {pairedSource}</span>}{requireHindi&&<span>Hindi preferred</span>}<button type="button" className="rounded-md border border-neutral-700 px-2 py-1 hover:bg-neutral-800" onClick={()=>{const t=playerLogText();(navigator.clipboard?.writeText(t)||Promise.reject()).then(()=>setPlayerNotice("Playback log copied."),()=>setPlayerNotice("Could not copy the log."))}}>Copy playback log</button></div>
+              <div className="flex flex-wrap items-center gap-2 text-xs text-neutral-400"><span className="rounded-md border border-neutral-700 px-2 py-1">Current source: {activeStream?.server || "Not selected"}</span>{pairedSource&&<span>Android preference: {pairedSource}</span>}{requireHindi&&<span>Hindi preferred</span>}<button type="button" className="rounded-md border border-neutral-700 px-2 py-1 hover:bg-neutral-800" onClick={()=>{const t=playerLogText();(navigator.clipboard?.writeText(t)||Promise.reject()).then(()=>setPlayerNotice("Playback log copied."),()=>setPlayerNotice("Could not copy the log."))}}>Copy playback log</button></div>
               <div className="space-y-2 border-b border-neutral-800 pb-3">
                 <div className="flex flex-wrap justify-between items-center gap-2">
                   <h3 className="text-xs font-semibold text-neutral-200">Installed browser sources</h3>
@@ -2879,7 +2887,7 @@ export function BrowserEpisodes({ entry, watchEpisode }: { entry: Anime_Entry; w
                             HSUB
                           </span>
                         )}
-                        {key}
+                        {serverLabel(key)}
                       </button>
                     )
                   })}
@@ -2921,7 +2929,7 @@ export function BrowserEpisodes({ entry, watchEpisode }: { entry: Anime_Entry; w
                             : "bg-[#1e1e1e] text-neutral-300 hover:bg-[#2a2a2a] hover:text-white"
                         }`}
                       >
-                        {key}
+                        {serverLabel(key)}
                       </button>
                     )
                   })}

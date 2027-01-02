@@ -5,7 +5,7 @@ import { allowedMediaHost } from "../server/media-hosts.js";
 import { animetsuStreams } from "../server/animetsu.js";
 import { hindiHandler } from "../server/hindi.js";
 import { titleLogoHandler } from "../server/title-logo.js";
-import { listExtensions, extensionById, resolveExtensionStreams } from "../server/extensions.js";
+import { listExtensions, extensionById, resolveExtensionStreams, resolveMegaplay, resolveZoko } from "../server/extensions.js";
 const API = "https://core.justanime.to/api";
 const SITE = "https://justanime.to";
 const UA = "Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36";
@@ -380,9 +380,63 @@ function normalizeBlock(payload, endpoint, category, req) {
   };
 }
 
+// Converts a direct adapter result into the built-in /api/justanime?action=streams shape.
+function directExtensionBlock(req, resolved, serverName, serverId) {
+  if (!resolved || !Array.isArray(resolved.sources) || !resolved.sources.length) return null;
+  const sources = resolved.sources.map(source => ({
+    url: mediaUrl(req, source.url, source.isM3U8 !== false, source.headers, { nativeProxy: false }),
+    originalUrl: source.url,
+    quality: source.quality || "Auto",
+    server: serverName,
+    serverId,
+    type: serverName,
+    isM3U8: source.isM3U8 !== false,
+    isDub: resolved.category === "dub"
+  })).filter(item => item.url);
+  if (!sources.length) return null;
+  const referer = resolved.referer || resolved.sources[0]?.referer || "https://megaplay.buzz/";
+  let origin = "https://megaplay.buzz";
+  try { origin = new URL(referer).origin; } catch { /* keep default */ }
+  const tracks = (Array.isArray(resolved.tracks) ? resolved.tracks : []).map(track => ({
+    url: mediaUrl(req, track.file, false, { Referer: referer, Origin: origin, "User-Agent": UA, Accept: "*/*" }, { nativeProxy: false }),
+    lang: String(track.label || "Subtitle"),
+    type: "subtitles"
+  })).filter(track => track.url);
+  return {
+    server: serverName,
+    serverId,
+    sources,
+    tracks,
+    intro: resolved.intro || null,
+    outro: resolved.outro || null,
+    headers: {}
+  };
+}
+
 async function streams(req, animeId, episode, server, category) {
   const cleanCategory = category === "dub" ? "dub" : "sub";
   const explicit = String(server || "auto").toLowerCase();
+  const directIdentity = {
+    anilistId: /^\d{1,12}$/.test(String(animeId)) ? Number(animeId) : undefined,
+    malId: /^\d{1,12}$/.test(String(req?.query?.malId || req?.query?.mal || ""))
+      ? String(req.query.malId || req.query.mal)
+      : undefined,
+    episode: Number(episode),
+    signal: AbortSignal.timeout(14000)
+  };
+  // Direct first-party adapters used when JustAnime's stream endpoints refuse
+  // the request (for example Cloudflare Turnstile `pass_required`). They keep
+  // the built-in server list working without depending on an extension.
+  async function tryDirectProvider(provider) {
+    const resolved = provider === "zoko"
+      ? await resolveZoko({ ...directIdentity, category: cleanCategory })
+      : await resolveMegaplay({ ...directIdentity, category: cleanCategory });
+    const parsed = provider === "zoko"
+      ? directExtensionBlock(req, resolved, "Zoko", "zokoanime")
+      : directExtensionBlock(req, resolved, "Momo", "momo");
+    if (!parsed) throw new Error("No " + cleanCategory.toUpperCase() + " streams from " + (provider === "zoko" ? "Zoko" : "MegaPlay"));
+    return parsed;
+  }
   let endpoints;
   if (explicit === "auto" || explicit === "default") {
     endpoints = [
@@ -420,7 +474,15 @@ async function streams(req, animeId, episode, server, category) {
   async function tryEndpoint(endpoint) {
     const payload = await getJson(req, endpoint, 8500);
     const parsed = normalizeBlock(payload, endpoint, cleanCategory, req);
-    if (!parsed || !parsed.sources.length) throw new Error("No " + cleanCategory.toUpperCase() + " streams at " + endpoint);
+    if (!parsed || !parsed.sources.length) {
+      const labelled = !!(payload && typeof payload === "object" && (payload.sub || payload.dub || payload.hsub));
+      const endpointCategory = String(endpoint).includes("/dub") ? "dub" : "sub";
+      const error = new Error("No " + cleanCategory.toUpperCase() + " streams at " + endpoint);
+      // A flat, unlabelled answer from the other audio channel is a definitive
+      // "not available" answer, not a transport failure.
+      if (!labelled && endpointCategory !== cleanCategory) error.definitive = true;
+      throw error;
+    }
     return {
       ...parsed,
       intro: parsed.intro || payload.intro || payload.sub?.intro || payload.dub?.intro || null,
@@ -430,26 +492,43 @@ async function streams(req, animeId, episode, server, category) {
   }
 
   if (explicit !== "auto" && explicit !== "default") {
-    const selected = await tryEndpoint(endpoints[0]);
-    return {
-      ...selected,
-      servers: [{ id: selected.serverId, name: selected.server }]
-    };
+    try {
+      const selected = await tryEndpoint(endpoints[0]);
+      return {
+        ...selected,
+        servers: [{ id: selected.serverId, name: selected.server }]
+      };
+    } catch (error) {
+      // JustAnime's own MegaPlay/Zoko endpoints can be gated (HTTP 403) while
+      // the upstream embeds remain reachable directly.
+      const directProvider = explicit === "zokoanime" || explicit === "zoko" ? "zoko"
+        : explicit === "megaplay" || explicit === "momo" ? "megaplay"
+        : "";
+      if (!directProvider || error?.definitive) throw error;
+      const parsed = await tryDirectProvider(directProvider);
+      return { ...parsed, servers: [{ id: parsed.serverId, name: parsed.server }] };
+    }
   }
 
   // A successful *single* server is not a list of available servers.
   // Resolve the independent endpoints concurrently and collect the ones which
   // really returned a stream for the requested audio language. Do not show a
   // server just because its ID exists in SERVER_OPTIONS.
-  const results = new Array(endpoints.length);
+  const results = endpoints.map(() => undefined);
   let announceFirst;
   const firstSuccess = new Promise(resolve => { announceFirst = resolve; });
-  const requests = endpoints.map((endpoint, index) =>
-    tryEndpoint(endpoint).then(
-      value => { results[index] = { value }; announceFirst(); },
-      error => { results[index] = { error: error?.message || String(error) }; }
-    )
+  const record = (index, promise) => promise.then(
+    value => { results[index] = { value }; announceFirst(); },
+    error => { results[index] = { error: error?.message || String(error) }; }
   );
+  const requests = endpoints.map((endpoint, index) => record(index, tryEndpoint(endpoint)));
+  if (directIdentity.anilistId || directIdentity.malId) {
+    for (const provider of ["megaplay", "zoko"]) {
+      const index = results.length;
+      results.push(undefined);
+      requests.push(record(index, tryDirectProvider(provider)));
+    }
+  }
   const allFinished = Promise.all(requests);
   // Start playback fast: as soon as ONE server returns a stream, give the other
   // mirrors only a short window (700 ms) to join the list instead of waiting for
@@ -631,17 +710,20 @@ export default async function handler(req, res) {
         }, "no-store");
       }
       const resolvedCategory = result.category === "dub" ? "dub" : "sub";
-      const sources = result.sources.map(source => ({
-        url: mediaUrl(req, source.url, true, source.headers, { nativeProxy: false }),
-        originalUrl: source.url,
-        quality: source.quality || "Auto",
-        server: source.server,
-        serverId: "ext:" + extension.id,
-        type: "hls",
-        isM3U8: true,
-        isDub: resolvedCategory === "dub",
-        ...(source.audioLanguage ? { audioLanguage: source.audioLanguage } : {})
-      }));
+      const sources = result.sources.map(source => {
+        const isHls = source.type !== "mp4" && source.isM3U8 !== false;
+        return {
+          url: mediaUrl(req, source.url, isHls, source.headers, { nativeProxy: false }),
+          originalUrl: source.url,
+          quality: source.quality || "Auto",
+          server: source.server,
+          serverId: "ext:" + extension.id,
+          type: isHls ? "hls" : "mp4",
+          isM3U8: isHls,
+          isDub: resolvedCategory === "dub",
+          ...(source.audioLanguage ? { audioLanguage: source.audioLanguage } : {})
+        };
+      });
       const trackReferer = result.referer || result.sources?.[0]?.referer || "https://megaplay.buzz/";
       let trackOrigin = "https://megaplay.buzz";
       try { trackOrigin = new URL(trackReferer).origin; } catch { /* keep default */ }

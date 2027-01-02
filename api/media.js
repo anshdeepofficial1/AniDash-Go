@@ -39,8 +39,11 @@ function headersFor(target, req, custom = {}) {
   const isVidtubeCdn = host === "vidtube.site" || host.endsWith(".vidtube.site") ||
     host.endsWith(".crystaldrift.world") || host.endsWith(".mistyhorizon.world") ||
     host.endsWith(".emeralddrift.world");
+  const isZokoCdn = host === "dramahot.top" || host.endsWith(".dramahot.top") ||
+    host === "drama1.cfd" || host.endsWith(".drama1.cfd");
   const referer = custom.referer || custom.Referer || (isJustAnime ? "https://justanime.to/" : isAnimex ? "https://animex.one/" : isKwik ? "https://kwik.cx/" :
-    isMegaplayCdn ? "https://megaplay.buzz/" : isVidtubeCdn ? "https://vidtube.site/" : "https://" + target.hostname + "/");
+    isMegaplayCdn ? "https://megaplay.buzz/" : isVidtubeCdn ? "https://vidtube.site/" :
+      isZokoCdn ? "https://zokoanime.video/" : "https://" + target.hostname + "/");
   const origin = custom.origin || custom.Origin || (() => {
     try { return new URL(referer).origin; } catch { return "https://" + target.hostname; }
   })();
@@ -64,7 +67,7 @@ function headersFor(target, req, custom = {}) {
   return headers;
 }
 
-async function fetchAllowed(target, req, custom = {}, externalProxyHop = false) {
+async function fetchAllowed(target, req, custom = {}, externalProxyHop = false, timeoutMs = 8500) {
   let current = target;
   for (let redirects = 0; redirects <= 4; redirects++) {
     if (!allowedHost(current.hostname)) throw new Error("Media redirect left AniDash's allow-list");
@@ -75,7 +78,7 @@ async function fetchAllowed(target, req, custom = {}, externalProxyHop = false) 
       method: "GET",
       redirect: "manual",
       headers: isProxyFrontDoor ? headersFor(current, req) : headersFor(current, req, custom),
-      signal: AbortSignal.timeout(8500)
+      signal: AbortSignal.timeout(timeoutMs)
     });
     if (![301, 302, 303, 307, 308].includes(response.status)) return response;
     const location = response.headers.get("location");
@@ -213,13 +216,17 @@ export default async function handler(req, res) {
     let target = requested;
     let usesExternalProxy = original !== null;
     let upstream;
+    // Playlists are tiny and must fail fast; media segments can be several
+    // megabytes, so they get the longer function budget instead of an 8.5s cut.
+    const isPlaylistRequest = req.query?.hls === "1" || /\.m3u8(?:$|\?)/i.test(requested.pathname + requested.search);
+    const upstreamTimeout = isPlaylistRequest ? 8500 : 55000;
 
     // The remote Neko relay is a useful fallback, not a single point of
     // failure. If that relay fails from the current region, retry the original
     // vetted host directly with its real Referer/Origin headers.
     async function tryDirectOrigin() {
       if (!original) return false;
-      const response = await fetchAllowed(original, req, playbackHeaders, false);
+      const response = await fetchAllowed(original, req, playbackHeaders, false, upstreamTimeout);
       if (!response.ok && response.status !== 206) return false;
       upstream = response;
       target = original;
@@ -227,7 +234,7 @@ export default async function handler(req, res) {
       return true;
     }
     try {
-      upstream = await fetchAllowed(target, req, playbackHeaders, usesExternalProxy);
+      upstream = await fetchAllowed(target, req, playbackHeaders, usesExternalProxy, upstreamTimeout);
     } catch (error) {
       if (!original) throw error;
       const worked = await tryDirectOrigin();

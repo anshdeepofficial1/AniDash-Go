@@ -46,7 +46,10 @@ export const MEDIA_ALLOWED_HOSTS = [
   "theforgottenchapter.org",
   "veloxcdn.team",
   "hianimetv.ch",
-  "mysubsplay.com"
+  "mysubsplay.com",
+  // Server-extension CDNs (direct ZokoAnime / Miruro).
+  "dramahot.top",
+  "drama1.cfd"
 ];
 
 export function allowedMediaHost(hostname) {
